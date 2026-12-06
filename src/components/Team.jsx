@@ -36,7 +36,6 @@ const APEX_AT = 0.44; // fração da troca em que o card passa pelo ponto alto
 
 const slotOf = (i, active) => (((i - active) % COUNT) + COUNT) % COUNT;
 const pct = (v) => `${v}%`;
-const pad = (n) => String(n).padStart(2, '0');
 
 /* Destino, coreografia, z-index e escurecimento de cada card para o estado
    atual do baralho. `early` = a troca ainda não passou do ponto alto do arco. */
@@ -475,7 +474,6 @@ const Team = () => {
                         </div>
                         <span className="team-card-shade" />
                         <span className="team-card-spot" />
-                        <span className="team-card-index">{pad(i + 1)}</span>
 
                         <div className="team-card-meta">
                           <div>
@@ -535,7 +533,6 @@ const Team = () => {
                     onClick={() => go(i)}
                   >
                     <span className="team-tab-label">
-                      <span className="team-tab-num">{pad(i + 1)}</span>
                       {m.tab}
                     </span>
                     <span className="team-tab-track">

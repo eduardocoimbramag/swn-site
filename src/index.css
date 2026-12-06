@@ -2962,18 +2962,6 @@ button {
   opacity: 1;
 }
 
-.team-card-index {
-  position: absolute;
-  top: 1.4rem;
-  left: 1.5rem;
-  z-index: 2;
-  font-family: 'Sora', sans-serif;
-  font-size: 0.72rem;
-  font-weight: 600;
-  letter-spacing: 0.2em;
-  color: rgba(255, 255, 255, 0.55);
-}
-
 .team-card-meta {
   position: absolute;
   left: 1.5rem;
@@ -3114,18 +3102,6 @@ button {
   text-overflow: ellipsis;
 }
 
-.team-tab-num {
-  font-size: 0.68rem;
-  letter-spacing: 0.16em;
-  color: var(--cyan);
-  opacity: 0.55;
-  transition: opacity 0.4s ease;
-}
-
-.team-tab[aria-selected='true'] .team-tab-num {
-  opacity: 1;
-}
-
 .team-tab-track {
   position: relative;
   height: 2px;
@@ -3216,11 +3192,6 @@ button {
   }
 
   /* Narrow cards: compact caption so the artwork keeps the stage */
-  .team-card-index {
-    top: 1.1rem;
-    left: 1.15rem;
-  }
-
   .team-card-meta {
     left: 1.15rem;
     right: 1rem;
