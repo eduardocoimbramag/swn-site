@@ -2,28 +2,32 @@ import React, { useEffect, useRef } from 'react';
 import { SWAN_PATH } from './svg/BrandSwan';
 import CompassStar from './svg/CompassStar';
 import usePrefersReducedMotion from '../hooks/usePrefersReducedMotion';
-import { RiverScene, clamp01, segment, smoothstep } from '../lib/riverScene';
+import { RiverScene, clamp01, lerp, segment, smoothstep } from '../lib/riverScene';
 
 /**
- * SwanRiver — o cisne desenhado pelo scroll, agora nadando num rio.
+ * SwanRiver — o cisne desenhado pelo scroll, nadando num rio.
  *
  * Três tempos, guiados pelo progresso da seção (fixa na tela via sticky):
  *   1. Desenho  — horizonte, água e cisne são traçados conforme o scroll.
  *   2. Calmaria — a cena estabiliza: o reflexo surge e a água só respira.
- *   3. Nado     — a barra avança com o scroll; ao encostar em cada ponto o
- *                 scroll para e a troca acontece: o vento sobe, o texto atual
- *                 é levado, o próximo chega da direita, o cisne rema sem sair
- *                 do centro e, quando a palavra assenta, desacelera. Só então
- *                 o scroll é liberado.
- *
- * A cada palavra, um par de cards ladeia o cisne: eles surgem quando o cisne
- * desacelera, irradiando da estrela no canto, e partem com a próxima rajada.
+ *   3. Viagem   — a barra avança com o scroll; ao encostar em cada ponto o
+ *                 scroll para e a troca acontece em dois movimentos:
+ *                   • Arrancada: o vento sobe e o cisne rema forte até o
+ *                     centro da tela (no 1º ponto ele já está lá e rema no
+ *                     lugar). O conteúdo anterior é levado pela rajada.
+ *                   • Deriva: o cisne para de remar e a correnteza o leva,
+ *                     desacelerando, até o canto esquerdo — na mesma linha
+ *                     d'água. Enquanto ele se afasta, o conteúdo novo chega
+ *                     ao centro: a palavra trazida pelo vento, a legenda e
+ *                     o par de cards.
+ *                 Só quando o cisne estaciona e a palavra assenta o scroll
+ *                 é liberado.
  *
  * Tudo roda num único requestAnimationFrame imperativo (canvas + estilos
  * escritos direto no DOM) — nenhum re-render do React por frame.
  */
 
-/* `cards`: o par que ladeia o cisne em cada ato — [esquerda, direita].
+/* `cards`: o par exibido no centro em cada ato — [esquerda, direita].
    `image` (opcional): foto vertical (~3:4) que preenche o card, com o texto
    sobre um degradê na base. Para as definitivas, coloque os arquivos em
    /public/about/ (ex.: '/about/quem-somos-1.webp', 680×900) e descreva-as em
@@ -72,9 +76,8 @@ const ACTS = [
 ];
 
 /* Linha do tempo — progresso da seção (0 = fixou na tela, 1 = vai soltar).
-   Calibrada para a altura da seção no CSS (.swan-river): com dois pontos, o
-   desenho, a distância entre as paradas e a saída mantêm o mesmo ritmo em vh
-   de rolagem que tinham com três. Mudou um, revise o outro. */
+   Calibrada para a altura da seção no CSS (.swan-river). Mudou um, revise o
+   outro. */
 const TIMELINE = {
   horizon: [-0.08, 0.08],
   ridge: [0.05, 0.2],
@@ -106,39 +109,61 @@ const ACT_IN_S = 1.35;     // borda → centro
 const ACT_OUT_S = 0.95;    // centro → fora: a rajada leva a palavra
 const STAGGER = 0.5;       // atraso entre a primeira e a última letra (entrada)
 const STAGGER_OUT = 0.35;  // na saída a rajada leva a palavra mais junta
-
-/* Nado: o vento sobe quando um texto é trazido/levado e o cisne desacelera
-   com inércia quando a palavra assenta no centro. */
-const SWIM_SETTLE = 0.12;  // deslize suave com um texto em cena
-const SWIM_ACCEL = 4.6;    // ω da mola ao acelerar (~0,9s)
-const SWIM_DECEL = 2.4;    // ω ao desacelerar (~1,5s de inércia)
-const WIND_TO_ENTER = 0.3; // da calmaria, o texto só parte quando o vento pegou
-const WIND_TO_EXIT = 0.22; // a rajada chega antes de levar a palavra
 const LANDED = 0.85;       // progresso em que a palavra já assentou aos olhos
 
+/* Nado: o vento sobe na arrancada e cai, com inércia, na deriva */
+const SWIM_SETTLE = 0.12;  // deslize suave com um texto em cena
+const SWIM_ACCEL = 4.6;    // ω da mola ao acelerar (~0,9s)
+const SWIM_DECEL = 1.8;    // ω ao desacelerar (~2s de inércia, junto com a deriva)
+const WIND_TO_EXIT = 0.22; // a rajada chega antes de levar a palavra
+
+/* Viagem do cisne — mola na horizontal. Partindo do repouso ela acelera,
+   atinge o pico de velocidade e desacelera até parar; trocar o alvo no meio
+   do caminho preserva a velocidade, então a virada no centro sai contínua
+   (avança, perde força, é levado de volta). A remada é levemente
+   subamortecida: o cisne chega de fato ao meio, com um resto de embalo
+   (~3%), em vez de se arrastar na cauda da mola. A deriva é crítica: uma
+   longa desaceleração até parar no canto, sem passar do ponto. */
+const SURGE_W = 1.9;       // ω remando até o centro (chega ao meio em ~2s)
+const SURGE_ZETA = 0.75;   // amortecimento da remada
+const DRIFT_W = 1.5;       // ω levado pela correnteza até a esquerda (~3s)
+const SURGE_HOLD = 1.5;    // tempo mínimo da arrancada (no 1º ponto: remando no lugar)
+const CENTERED = 0.015;    // fração da viagem que já conta como "no centro"
+const TEXT_AT = 0.16;      // deriva em que a palavra começa a chegar
+const CARDS_AT = 0.55;     // deriva mínima para os cards surgirem…
+const CARDS_TEXT = 0.6;    // …com a palavra já assim de dentro
+const PARKED = 0.93;       // deriva em que a chegada pulsa na água
+const RELEASE_DRIFT = 0.9; // o último trecho da deriva acontece já com o scroll livre
+const PARK_SCALE_COMPACT = 0.8; // no celular o cisne recua menor para o canto
+
 /* Parada em cada ponto: o scroll só volta a andar depois que o cisne
-   desacelerou (nado ≤ RELEASE_SWIM). LOCK_MAX_S é a válvula de segurança. */
+   estacionou e o vento baixou. LOCK_MAX_S é a válvula de segurança. */
 const RELEASE_SWIM = SWIM_SETTLE + 0.12;
-const LOCK_MAX_S = 7;
+const LOCK_MAX_S = 9;
 const SCROLL_KEYS = new Set([' ', 'Spacebar', 'PageDown', 'PageUp', 'ArrowDown', 'ArrowUp', 'Home', 'End']);
 
-/* Cards: surgem com o cisne já desacelerando e se apoiam na geometria dele */
-const CARDS_AT = 0.72;     // nado em que o par começa a surgir (desacelerando)
+/* Cards */
 const CARD_DRIFT = 36;     // px que a correnteza desloca o card na entrada/saída
 const CARD_OUT_S = 0.9;    // depois disso o par que saiu volta ao estado inicial
 const CARD_MAX_W = 340;
-const CARD_MIN_W = 240;    // abaixo disso o par desce para baixo da água
-const CARD_RATIO = 1.1;    // card com foto: retrato (altura / largura)
-const CARD_MIN_RATIO = 1.05; // sem altura sobrando, estreita antes de deitar
+const CARD_GAP = 18;       // entre os dois cards, no centro
+const CARD_MIN_W = 230;    // abaixo disso o par desce para baixo da água
+const CARD_IDEAL_W = 290;  // largura buscada no centro (desloca o bloco se preciso)
+const CARD_WIDE_MIN_H = 260; // card com foto mais baixo que isso: desce também
+const CARD_RATIO_WIDE = 1.22; // card com foto no centro: retrato (altura / largura)
+const CARD_PHOTO_MIN = 0.42; // foto visível acima da copy, em fração da largura
+const CARD_RATIO = 1.1;    // card com foto empilhado
 const CARD_MIN_H = 110;    // piso do card com foto (empilhado, telas baixas)
 const CARD_TEXT_MIN_H = 170; // abaixo disso o card com foto mostra só o título
 const CARD_STACK_MAX_W = 600; // largura do par empilhado (CSS: .is-cards-stacked)
 const CARD_STACK_GAP = 12;
+const CONTENT_MIN_W = CARD_MIN_W * 2 + CARD_GAP;
+const CONTENT_IDEAL_W = CARD_IDEAL_W * 2 + CARD_GAP;
+const CONTENT_MAX_W = CARD_MAX_W * 2 + CARD_GAP;
 const HAS_MEDIA = ACTS.some((act) => act.cards.some((card) => card.image));
 const SWAN_EXTENT = [119, 886]; // laterais do cisne no viewBox (fallback do getBBox)
 const SWAN_GLOW_PX = 8;    // o brilho do traço avança um pouco além do path
-const CARD_EDGE_MIN = 28;  // folga mínima entre o card e o cisne / a borda
-const CARD_ANCHOR_Y = 520; // altura do cisne (viewBox) onde os cards se alinham
+const EDGE_MIN = 28;       // folga mínima até a borda da tela
 const SIDES = ['left', 'right'];
 
 const clampTo = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -243,6 +268,28 @@ const RiverCard = ({ card, side }) => (
   </article>
 );
 
+/* Palavra do ato: cada letra viaja sozinha, mas as letras de uma mesma
+   palavra não se separam na quebra de linha */
+const ActWord = ({ word }) => (
+  <h3 className="swan-river-act-word">
+    <span className="swan-river-sr">{word}</span>
+    <span aria-hidden="true">
+      {word.split(' ').map((w, i, all) => (
+        <React.Fragment key={i}>
+          <span className="swan-river-word">
+            {Array.from(w).map((ch, j) => (
+              <span key={j} className="swan-river-char">
+                {ch}
+              </span>
+            ))}
+          </span>
+          {i < all.length - 1 && ' '}
+        </React.Fragment>
+      ))}
+    </span>
+  </h3>
+);
+
 const SwanRiver = () => {
   const reduced = usePrefersReducedMotion();
   const hiddenStroke = reduced ? undefined : { strokeDasharray: '0 1', visibility: 'hidden' };
@@ -251,6 +298,7 @@ const SwanRiver = () => {
   const stickyRef = useRef(null);
   const backRef = useRef(null);
   const frontRef = useRef(null);
+  const stageLightRef = useRef(null);
   const swanBoxRef = useRef(null);
   const swanBodyRef = useRef(null);
   const fillRef = useRef(null);
@@ -293,6 +341,22 @@ const SwanRiver = () => {
     let L = null;
     let range = 1;
 
+    /* ---------- Viagem do cisne ----------
+       `x` é o deslocamento horizontal (px) a partir do centro; `parkX` o
+       ponto de estacionamento no canto esquerdo (negativo). */
+    const swan = { x: 0, v: 0, a: 0 };
+    let parkX = 0;
+    let parkScale = 1;
+    let drift = 0; // 0 = no centro · 1 = estacionado à esquerda
+    const flow = {
+      goal: -1,      // ato para o qual a coreografia caminha
+      surge: false,  // arrancada: remando até o centro (ou no lugar)
+      since: 0,
+      parked: false  // a chegada desta viagem já pulsou na água
+    };
+
+    const swanSize = () => lerp(1, parkScale, drift);
+
     const measure = () => {
       const W = sticky.clientWidth;
       const H = sticky.clientHeight;
@@ -304,61 +368,133 @@ const SwanRiver = () => {
       box.top = `${L.swanY}px`;
       box.width = `${L.S}px`;
       box.height = `${L.S}px`;
-      sticky.style.setProperty('--river-text-y', `${L.textY}px`);
       /* traço com espessura constante na tela (em unidades do viewBox) */
       strokeGroupRef.current.setAttribute('stroke-width', (STROKE_PX / L.scale).toFixed(2));
       echoGroupRef.current.setAttribute('stroke-width', (ECHO_PX / L.scale).toFixed(2));
       for (const tip of tips) tip.setAttribute('r', (TIP_PX / L.scale).toFixed(2));
 
-      /* Cards: cada um centralizado na faixa entre a lateral do cisne e a
-         borda da tela — mesma distância dos dois lados. Faixas iguais, cards
-         iguais: vale a mais estreita. Sem largura suficiente, o par desce
-         para baixo da linha d'água. */
-      const swanL = L.swanX + swanExtent[0] * L.scale - SWAN_GLOW_PX;
-      const swanR = L.swanX + swanExtent[1] * L.scale + SWAN_GLOW_PX;
-      const lane = Math.min(swanL, W - swanR);
-      const edge = Math.max(CARD_EDGE_MIN, W * 0.025);
-      let cardW = Math.min(CARD_MAX_W, lane - edge * 2);
-      const stacked = cardW < CARD_MIN_W;
-      /* teto dos cards: acima da barra de progresso (CSS: bottom + altura) */
-      const floor = H - clampTo(H * 0.04, 20, 36) - 10 - 18;
-      const anchor = L.swanY + CARD_ANCHOR_Y * L.scale;
-      let cardY = anchor;
-      let mediaH = 0;
+      const set = (name, px) => sticky.style.setProperty(name, `${px.toFixed(1)}px`);
 
-      if (stacked) {
-        /* abaixo da linha d'água, lado a lado, até a barra */
-        const colW = (Math.min(W - 32, CARD_STACK_MAX_W) - CARD_STACK_GAP) / 2;
-        const top = L.waterY + clampTo(H * 0.035, 20, 36);
-        mediaH = Math.max(CARD_MIN_H, Math.min(colW * CARD_RATIO, floor - top));
+      /* ----- Estacionamento: a lateral esquerda do cisne encosta na folga
+         da borda. A escala pivota no centro da caixa (transform-origin), na
+         linha d'água — a altura do cisne na água não muda. ----- */
+      const pivot = L.swanX + L.S / 2;
+      const left0 = L.swanX + swanExtent[0] * L.scale - SWAN_GLOW_PX;
+      const right0 = L.swanX + swanExtent[1] * L.scale + SWAN_GLOW_PX;
+      const edge = L.compact ? Math.max(14, W * 0.035) : Math.max(EDGE_MIN, W * 0.04);
+      parkScale = L.compact ? PARK_SCALE_COMPACT : 1;
+      parkX = Math.min(0, edge - (pivot + (left0 - pivot) * parkScale));
+      const parkedRight = pivot + parkX + (right0 - pivot) * parkScale;
+
+      /* ----- Conteúdo: palavra + legenda + par de cards, centralizado na
+         tela e sem encostar no cisne estacionado. Se não couber centrado,
+         ocupa a faixa à direita dele; se nem assim, o par desce para baixo
+         da linha d'água (empilhado) e a palavra fica sobre o cisne. ----- */
+      const gap = clampTo(W * 0.035, 28, 64);
+      const top = L.safeTop + 6;
+      const floor = H - clampTo(H * 0.04, 20, 36) - 10 - 22; // acima da barra
+      /* centrado na tela quando cabe com folga; senão, na largura ideal e o
+         mais perto do centro que o cisne estacionado permite */
+      const laneL = parkedRight + gap;
+      const laneR = W - edge;
+      const centered = 2 * Math.min(W / 2 - edge, W / 2 - laneL);
+      let contentW;
+      let cx;
+      if (centered >= CONTENT_IDEAL_W) {
+        contentW = Math.min(CONTENT_MAX_W, centered);
+        cx = W / 2;
       } else {
-        /* nas laterais, alinhados ao cisne — mas sempre abaixo do texto do ato */
+        contentW = Math.min(CONTENT_IDEAL_W, laneR - laneL);
+        cx = clampTo(W / 2, laneL + contentW / 2, laneR - contentW / 2);
+      }
+      let wide = contentW >= CONTENT_MIN_W;
+
+      let textY = 0;
+      let cardY = 0;
+      let cardW = 0;
+      let cardH = 0;
+      let lightY = 0;
+      let lightH = 0;
+
+      if (wide) {
+        set('--river-text-x', cx);
+        set('--river-text-w', contentW);
+        sticky.classList.add('is-content-wide');
+        sticky.classList.remove('is-cards-stacked', 'is-cards-tight');
         const textH = Math.max(0, ...actRefs.current.map((el) => el?.offsetHeight || 0));
-        const ceil = L.textY + textH / 2 + 20;
-        let cardH;
+        const gapTC = clampTo(H * 0.045, 22, 44);
+        const avail = floor - top;
+        const room = avail - textH - gapTC;
+        cardW = Math.min(CARD_MAX_W, (contentW - CARD_GAP) / 2);
+        set('--river-card-w', cardW);
         if (HAS_MEDIA) {
-          /* retrato: se a altura não comporta, estreita em vez de achatar */
-          mediaH = Math.max(CARD_MIN_H, Math.min(cardW * CARD_RATIO, floor - ceil));
-          cardW = Math.min(cardW, mediaH / CARD_MIN_RATIO);
-          cardH = mediaH;
+          /* retrato com a copy inteira na base e um bom pedaço da foto
+             acima dela — a altura sai da maior copy do par, já medida na
+             largura final */
+          const copyH = Math.max(
+            0,
+            ...pairRefs.current.flatMap((el) =>
+              Array.from(el?.querySelectorAll('.swan-river-card-content') || [], (c) => c.offsetHeight)
+            )
+          );
+          const need = copyH + cardW * CARD_PHOTO_MIN;
+          cardH = Math.min(room, Math.max(cardW * CARD_RATIO_WIDE, need));
+          wide = cardH >= Math.max(CARD_WIDE_MIN_H, copyH + 48);
         } else {
           cardH = Math.max(0, ...pairRefs.current.map((el) => el?.firstElementChild?.offsetHeight || 0));
+          wide = cardH <= room;
         }
-        cardY = Math.max(anchor, ceil + cardH / 2);
-        if (HAS_MEDIA) cardY = Math.min(cardY, Math.max(ceil + cardH / 2, floor - cardH / 2));
+        if (wide) {
+          /* o bloco inteiro na altura útil, um pouco acima do meio */
+          const blockH = textH + gapTC + cardH;
+          const blockTop = top + Math.max(0, (avail - blockH) * 0.38);
+          textY = blockTop + textH / 2;
+          cardY = blockTop + textH + gapTC + cardH / 2;
+          lightY = blockTop + blockH / 2;
+          lightH = blockH * 1.5;
+          const off = (cardW + CARD_GAP) / 2;
+          set('--river-card-lx', cx - off);
+          set('--river-card-rx', cx + off);
+        }
       }
 
-      sticky.style.setProperty('--river-card-lx', `${(swanL / 2).toFixed(1)}px`);
-      sticky.style.setProperty('--river-card-rx', `${((swanR + W) / 2).toFixed(1)}px`);
-      sticky.style.setProperty('--river-card-w', `${Math.max(0, cardW).toFixed(1)}px`);
-      sticky.style.setProperty('--river-card-h', `${mediaH.toFixed(1)}px`);
-      sticky.style.setProperty('--river-water-y', `${L.waterY}px`);
-      sticky.style.setProperty('--river-card-y', `${cardY.toFixed(1)}px`);
-      sticky.classList.toggle('is-cards-stacked', stacked);
-      sticky.classList.toggle(
-        'is-cards-tight',
-        stacked && (HAS_MEDIA ? mediaH < CARD_TEXT_MIN_H : H - L.waterY < 210)
-      );
+      if (!wide) {
+        /* palavra centrada acima do cisne; par abaixo da linha d'água */
+        cx = W / 2;
+        contentW = Math.min(W - 32, 760);
+        set('--river-text-x', cx);
+        set('--river-text-w', contentW);
+        sticky.classList.remove('is-content-wide');
+        sticky.classList.add('is-cards-stacked');
+        const colW = (Math.min(W - 32, CARD_STACK_MAX_W) - CARD_STACK_GAP) / 2;
+        const stackTop = L.waterY + clampTo(H * 0.035, 20, 36);
+        cardW = colW;
+        cardH = HAS_MEDIA ? Math.max(CARD_MIN_H, Math.min(colW * CARD_RATIO, floor - stackTop)) : 0;
+        textY = L.textY;
+        cardY = stackTop;
+        lightY = (textY + L.waterY) / 2;
+        lightH = (L.waterY - textY) * 1.6;
+        sticky.classList.toggle(
+          'is-cards-tight',
+          HAS_MEDIA ? cardH < CARD_TEXT_MIN_H : H - L.waterY < 210
+        );
+      }
+
+      set('--river-text-y', textY);
+      set('--river-card-w', Math.max(0, cardW));
+      set('--river-card-h', HAS_MEDIA ? cardH : 0);
+      set('--river-card-y', cardY);
+      set('--river-water-y', L.waterY);
+      set('--river-stage-x', cx);
+      set('--river-stage-y', lightY);
+      set('--river-stage-w', contentW * 1.45);
+      set('--river-stage-h', Math.max(lightH, 160));
+
+      /* parado (não no meio de uma viagem): acompanha o novo layout na hora */
+      if (!flow.surge && Math.abs(swan.v) < 4) {
+        swan.x = flow.goal >= 0 ? parkX : 0;
+        swan.v = 0;
+      }
     };
 
     /* Cada caneta avança na sua janela; a ponta luminosa acompanha o traço */
@@ -420,26 +556,74 @@ const SwanRiver = () => {
     let swimVel = 0;
     let lastFill = -1;
     let barVisible = false;
+    let lightOn = false;
     const barLit = ACTS.map(() => false);
     const barActive = ACTS.map(() => false);
     let t = 0;
+    let request = -1; // texto que o scroll já pediu (sincronizado após medir)
+
+    /* ---------- Viagem: arrancada → deriva ----------
+       Toda troca de ato começa com a arrancada (o cisne rema até o centro,
+       ou no lugar se já está lá). Ela termina quando o cisne chegou ao
+       centro, o conteúdo anterior saiu e passou o tempo mínimo; então a
+       correnteza o leva ao canto esquerdo — ou, sem ato pedido (voltando
+       para o topo), ele fica no centro e a água se acalma. */
+    const stepSwan = (dt) => {
+      if (flow.goal !== request) {
+        flow.goal = request;
+        flow.surge = true;
+        flow.since = t;
+        flow.parked = false;
+      }
+
+      const travel = Math.abs(parkX);
+      if (flow.surge) {
+        const centered = Math.abs(swan.x) <= Math.max(2, travel * CENTERED);
+        if (centered && stage.cur < 0 && t - flow.since >= SURGE_HOLD) flow.surge = false;
+      }
+
+      const target = flow.surge || flow.goal < 0 ? 0 : parkX;
+      /* a deriva é a correnteza (lenta, sem passar do ponto); a arrancada, a
+         remada (inclusive ao voltar para o centro quando o scroll sobe) */
+      const drifting = !flow.surge && flow.goal >= 0;
+      const w = drifting ? DRIFT_W : SURGE_W;
+      const zeta = drifting ? 1 : SURGE_ZETA;
+      const n = Math.max(1, Math.ceil(dt * 120));
+      const h = dt / n;
+      for (let i = 0; i < n; i++) {
+        swan.a = w * w * (target - swan.x) - 2 * zeta * w * swan.v;
+        swan.v += swan.a * h;
+        swan.x += swan.v * h;
+      }
+      drift = travel > 1 ? clamp01(swan.x / parkX) : 1;
+
+      /* estacionou: a água acusa a chegada (no último ato, com o clarão) */
+      if (!flow.parked && !flow.surge && flow.goal >= 0 && drift >= PARKED) {
+        flow.parked = true;
+        const final = flow.goal === ACTS.length - 1;
+        scene.pulse(final ? 1.15 : 0.75, final);
+      }
+    };
 
     /* ---------- Diretor de cena: um único texto no palco por vez ----------
-       O scroll só diz qual texto deveria estar em cena; a troca é sempre em
-       sequência — o atual sai por completo antes de o próximo entrar. Num
-       scroll rápido os textos intermediários são pulados, nunca empilhados. */
+       A viagem diz quando o conteúdo pode estar em cena: nunca na arrancada,
+       só depois que o cisne começou a derivar para a esquerda. A troca é
+       sempre em sequência — o atual sai por completo antes de o próximo
+       entrar; numa navegação rápida os intermediários são pulados. */
     const stage = {
       cur: -1,         // texto no palco (entrando, parado ou saindo)
       phase: 'idle',   // 'idle' | 'enter' | 'shown' | 'exit'
       exitTo: 2,       // para onde o texto atual está saindo
       last: -1,        // último texto que saiu do palco…
       lastExitTo: 2,   // …e por qual lado
-      shown: -1,       // último texto que assentou no centro
-      landed: false,   // a palavra em cena já assentou (o cisne pode desacelerar)
+      landed: false,   // a palavra em cena já assentou
       from: 1          // lado de onde o texto atual chegou (1 direita · −1 esquerda)
     };
 
-    const direct = (want, dt) => {
+    const direct = (dt) => {
+      const goal = flow.goal;
+      const want = !flow.surge && goal >= 0 && drift >= TEXT_AT ? goal : -1;
+
       if (stage.phase === 'idle') {
         if (want < 0) return;
         /* avançando, entra pela direita; voltando, pelo lado onde tinha saído */
@@ -452,28 +636,15 @@ const SwanRiver = () => {
       }
 
       const act = acts[stage.cur];
-      if ((stage.phase === 'enter' || stage.phase === 'shown') && want !== stage.cur) {
+      if ((stage.phase === 'enter' || stage.phase === 'shown') && goal !== stage.cur) {
         stage.phase = 'exit';
-        stage.exitTo = want > stage.cur ? 2 : 0;
+        stage.exitTo = goal > stage.cur ? 2 : 0;
         stage.landed = false;
-      } else if (stage.phase === 'exit' && want === stage.cur) {
-        stage.phase = 'enter'; // voltou atrás no meio da saída: o texto retorna
-        stage.from = stage.exitTo === 2 ? -1 : 1;
       }
 
       if (stage.phase === 'enter') {
-        if ((act.a === 0 || act.a === 2) && swim < WIND_TO_ENTER) return;
-        const arrived = moveAct(act, 1, dt);
-        /* pousou: pulso na água e o cisne começa a desacelerar */
-        if (!stage.landed && Math.abs(act.a - 1) <= 1 - LANDED) {
-          stage.landed = true;
-          const final = stage.cur === ACTS.length - 1;
-          scene.pulse(final ? 1.3 : 0.85, final);
-        }
-        if (arrived) {
-          stage.phase = 'shown';
-          stage.shown = stage.cur;
-        }
+        if (moveAct(act, 1, dt)) stage.phase = 'shown';
+        if (!stage.landed && Math.abs(act.a - 1) <= 1 - LANDED) stage.landed = true;
       } else if (stage.phase === 'exit') {
         if (act.a === 1 && swim < WIND_TO_EXIT) return;
         if (moveAct(act, stage.exitTo, dt)) {
@@ -481,7 +652,6 @@ const SwanRiver = () => {
           stage.lastExitTo = stage.exitTo;
           stage.cur = -1;
           stage.phase = 'idle';
-          if (want < 0) stage.shown = -1;
         }
       }
     };
@@ -493,10 +663,8 @@ const SwanRiver = () => {
 
     /* ---------- Paradas do scroll ----------
        A barra anda com o scroll; ao encostar num ponto o scroll trava ali,
-       a troca acontece (sai o texto, o cisne acelera, entra o próximo, o
-       cisne desacelera) e só então o scroll volta a andar. Um scroll rápido
+       a viagem acontece e só então o scroll volta a andar. Um scroll rápido
        nunca pula pontos: para sempre no primeiro que cruzar. */
-    let request = -1; // texto que o scroll já pediu (sincronizado após medir)
     const lock = { active: false, at: 0, y: 0, since: 0 };
     let lastScrollY = window.scrollY;
     let navigating = false; // clique em link/botão: rolagem programática, sem paradas
@@ -593,8 +761,12 @@ const SwanRiver = () => {
       if (!lock.active) return;
       const settled =
         request < 0
-          ? stage.phase === 'idle' && swim < 0.06
-          : stage.phase === 'shown' && stage.cur === request && swim <= RELEASE_SWIM;
+          ? !flow.surge && stage.phase === 'idle' && swim < 0.06 && Math.abs(swan.x) < 2
+          : !flow.surge &&
+            stage.phase === 'shown' &&
+            stage.cur === request &&
+            drift >= RELEASE_DRIFT &&
+            swim <= RELEASE_SWIM;
       if (settled || t - lock.since > LOCK_MAX_S) release();
     };
 
@@ -625,9 +797,10 @@ const SwanRiver = () => {
     };
 
     /* ---------- Cards: um par por texto ----------
-       Surgem quando a palavra assentou e o cisne já desacelera; saem assim que
-       a próxima troca começa. A coreografia é CSS (classes de estado); aqui só
-       se decide quando e de que lado — a correnteza vem de onde o texto veio. */
+       Surgem com o cisne já a caminho do canto e a palavra quase assentada;
+       saem assim que a próxima arrancada começa. A coreografia é CSS
+       (classes de estado); aqui só se decide quando e de que lado — a
+       correnteza vem de onde o texto veio. */
     const pairs = pairRefs.current.map((el) => ({ el, leaving: false, since: 0 }));
     let cardsOn = -1;
 
@@ -656,8 +829,14 @@ const SwanRiver = () => {
 
     const syncCards = () => {
       let want = cardsOn;
-      if (stage.cur < 0 || stage.phase === 'exit' || !stage.landed) want = -1;
-      else if (cardsOn !== stage.cur && swim <= CARDS_AT) want = stage.cur;
+      if (stage.cur < 0 || stage.phase === 'exit' || flow.surge) want = -1;
+      else if (
+        cardsOn !== stage.cur &&
+        drift >= CARDS_AT &&
+        Math.abs(acts[stage.cur].a - 1) <= 1 - CARDS_TEXT
+      ) {
+        want = stage.cur;
+      }
       if (want !== cardsOn) {
         if (cardsOn >= 0) hidePair(cardsOn);
         if (want >= 0) showPair(want);
@@ -668,6 +847,13 @@ const SwanRiver = () => {
           pair.el.classList.remove('is-leaving');
           pair.leaving = false;
         }
+      }
+
+      /* a luz do palco acompanha o conteúdo */
+      const lit = stage.cur >= 0 && stage.phase !== 'exit';
+      if (lit !== lightOn) {
+        lightOn = lit;
+        stageLightRef.current?.classList.toggle('is-lit', lit);
       }
     };
 
@@ -694,6 +880,7 @@ const SwanRiver = () => {
           act.cap.v = 0;
         }
         act.idle = offstage;
+        const away = exit === 1 ? -D : D;
 
         const wordEnter = clamp01(enter / 0.85);
         const n = act.chars.length;
@@ -703,7 +890,7 @@ const SwanRiver = () => {
           const xj = clamp01(exit * (1 + STAGGER_OUT) - STAGGER_OUT * lead);
           const travel = Math.min(1, 1 - ej + xj);
           writeGlyph(act.chars[j], act.glyphs[j], {
-            x: offstage ? (exit === 1 ? -D : D) : D * (1 - easeOutQuart(ej)) - D * easeInExit(xj),
+            x: offstage ? away : D * (1 - easeOutQuart(ej)) - D * easeInExit(xj),
             opacity: offstage ? 0 : smoothstep(clamp01(ej * 2.4)) * (1 - smoothstep(clamp01((xj - 0.12) / 0.6))),
             travel,
             strength: 1,
@@ -718,11 +905,10 @@ const SwanRiver = () => {
         /* legenda: chega um tempo depois da palavra e sai junto com ela */
         const ec = clamp01((enter - 0.3) / 0.7);
         const xc = clamp01(exit * 1.25);
-        const travel = Math.min(1, 1 - ec + xc);
         writeGlyph(act.caption, act.cap, {
-          x: offstage ? (exit === 1 ? -D : D) : D * (1 - easeOutQuart(ec)) - D * easeInExit(xc),
+          x: offstage ? away : D * (1 - easeOutQuart(ec)) - D * easeInExit(xc),
           opacity: offstage ? 0 : smoothstep(clamp01(ec * 2)) * (1 - smoothstep(clamp01(xc / 0.7))),
-          travel: travel * 0.5,
+          travel: Math.min(1, 1 - ec + xc) * 0.5,
           strength: 0.55,
           seed: 11 + i,
           dt,
@@ -744,19 +930,29 @@ const SwanRiver = () => {
       scrollSpeed += (Math.abs(raw - rawPrev) / dt - scrollSpeed) * (1 - Math.exp(-dt * 4));
       rawPrev = raw;
 
-      direct(request, dt);
+      stepSwan(dt);
+      direct(dt);
 
-      /* mola criticamente amortecida: acelera rápido, desacelera com inércia */
-      const busy = stage.phase === 'exit' || (stage.phase === 'enter' && !stage.landed);
-      const swimTarget = busy ? 1 : stage.shown >= 0 ? SWIM_SETTLE : 0;
+      /* vento: sobe na arrancada (e enquanto a rajada leva a palavra), cai
+         com inércia na deriva */
+      const swimTarget =
+        flow.surge || stage.phase === 'exit' ? 1 : flow.goal >= 0 ? SWIM_SETTLE : 0;
       const w = swimTarget > swim ? SWIM_ACCEL : SWIM_DECEL;
       swimVel += (w * w * (swimTarget - swim) - 2 * w * swimVel) * dt;
       swim = clamp01(swim + swimVel * dt);
-      const I = swim;
 
       const fill = smoothstep(segment(p, ...TIMELINE.fill));
+      const size = swanSize();
 
-      const pose = scene.step(dt, { swim: I, boost: clamp01(scrollSpeed / 0.35) * I, presence: fill });
+      const pose = scene.step(dt, {
+        swim,
+        boost: clamp01(scrollSpeed / 0.35) * swim,
+        presence: fill,
+        x: swan.x,
+        vx: swan.v,
+        ax: swan.a,
+        size
+      });
       scene.render({
         horizon: segment(p, ...TIMELINE.horizon),
         ridge: segment(p, ...TIMELINE.ridge),
@@ -766,12 +962,14 @@ const SwanRiver = () => {
         halo: smoothstep(segment(p, ...TIMELINE.halo))
       });
 
-      /* cisne SVG: traço, preenchimento e pose do nado */
+      /* cisne SVG: traço, preenchimento, viagem e pose do nado */
       drawSwan(segment(p, ...TIMELINE.stroke));
       if (Math.abs(fill - lastFill) > 0.002) {
         lastFill = fill;
         fillRef.current.style.opacity = fill.toFixed(3);
       }
+      swanBoxRef.current.style.transform =
+        `translate3d(${swan.x.toFixed(2)}px, 0, 0) scale(${size.toFixed(4)})`;
       swanBodyRef.current.style.transform =
         `translate3d(${pose.x.toFixed(2)}px, ${pose.y.toFixed(2)}px, 0) rotate(${pose.rot.toFixed(3)}deg) skewX(${pose.skew.toFixed(3)}deg)`;
 
@@ -802,6 +1000,11 @@ const SwanRiver = () => {
 
     measure();
     request = wantedAct(readProgress());
+    /* carregou já dentro de um ato (ex.: recarregar a página): o cisne
+       começa estacionado e só a palavra chega */
+    flow.goal = request;
+    flow.parked = request >= 0;
+    swan.x = request >= 0 ? parkX : 0;
     lastScrollY = window.scrollY;
     if (L) tick(1 / 60);
 
@@ -856,16 +1059,7 @@ const SwanRiver = () => {
           }}
           className="swan-river-act"
         >
-          <h3 className="swan-river-act-word">
-            <span className="swan-river-sr">{act.word}</span>
-            <span aria-hidden="true">
-              {Array.from(act.word).map((ch, j) => (
-                <span key={j} className="swan-river-char">
-                  {ch === ' ' ? ' ' : ch}
-                </span>
-              ))}
-            </span>
-          </h3>
+          <ActWord word={act.word} />
           <p className="swan-river-act-caption">{act.caption}</p>
           {reduced && (
             <div className="swan-river-pair">
@@ -888,6 +1082,8 @@ const SwanRiver = () => {
     >
       <div ref={stickyRef} className="swan-river-sticky">
         <canvas ref={backRef} className="swan-river-canvas" aria-hidden="true" />
+
+        {!reduced && <div ref={stageLightRef} className="swan-river-stage" aria-hidden="true" />}
 
         <div ref={swanBoxRef} className="swan-river-swan" aria-hidden="true">
           <div ref={swanBodyRef} className="swan-river-swan-body">

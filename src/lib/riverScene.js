@@ -9,8 +9,11 @@
  * Duas camadas: `back` fica atrás do cisne; `front` passa na frente dele
  * (rajadas mais próximas da câmera + flash do clímax).
  *
- * O cisne nunca sai do centro: a sensação de nado vem do rio correndo para a
- * esquerda com paralaxe (linhas próximas correm mais que as distantes).
+ * A sensação de nado vem do rio correndo para a esquerda com paralaxe (linhas
+ * próximas correm mais que as distantes). O cisne também viaja na horizontal
+ * (`x`, `size` em step): tudo o que pertence a ele — reflexo, oclusão, halo,
+ * esteira, menisco, anéis — é desenhado a partir do mesmo pivô, o ponto da
+ * linha d'água sob o centro da caixa do SVG (o transform-origin dele).
  */
 
 const TAU = Math.PI * 2;
@@ -57,6 +60,8 @@ export const computeLayout = (W, H) => {
     swanX,
     swanY,
     horizonY: waterY - Math.max(16, H * 0.045),
+    safeTop,
+    swanTop,
     textY: Math.round(safeTop + (swanTop - safeTop) * 0.5),
     k: Math.min(1.3, Math.max(0.62, H / 900)) // escala das medidas "de design"
   };
@@ -76,14 +81,23 @@ const makeCanvas = (w, h) => {
   return c;
 };
 
-/* Brilho máximo no centro (onde está o cisne), sumindo nas bordas da tela */
-const EDGE_STOPS = [[0, 0], [0.12, 0.3], [0.32, 0.78], [0.5, 1], [0.68, 0.78], [0.88, 0.3], [1, 0]];
+/* Brilho máximo sob a luz (o cisne), sumindo nas bordas da tela. Cada metade
+   da curva se estica entre a borda e o ponto de luz, que acompanha o cisne. */
+const EDGE_HALF = [[0, 0], [0.24, 0.3], [0.64, 0.78], [1, 1]];
 
-const edgeGradient = (ctx, W, rgb) => {
+const edgeGradient = (ctx, W, rgb, at = W / 2) => {
   const g = ctx.createLinearGradient(0, 0, W, 0);
-  for (const [o, a] of EDGE_STOPS) g.addColorStop(o, `rgba(${rgb}, ${a})`);
+  const c = Math.min(0.9, Math.max(0.1, at / W));
+  for (const [o, a] of EDGE_HALF) g.addColorStop(o * c, `rgba(${rgb}, ${a})`);
+  for (let i = EDGE_HALF.length - 2; i >= 0; i--) {
+    const [o, a] = EDGE_HALF[i];
+    g.addColorStop(1 - o * (1 - c), `rgba(${rgb}, ${a})`);
+  }
   return g;
 };
+
+/* Quanto a luz da água segue o cisne (1 = toda): o centro continua aceso */
+const LIGHT_FOLLOW = 0.55;
 
 /* Rajadas: o vento nunca é constante */
 const gustAt = (t) =>
@@ -109,6 +123,15 @@ export class RiverScene {
     this.flash = 0;
     this.pose = { x: 0, y: 0, rot: 0, skew: 0 };
 
+    /* Viagem horizontal do cisne (px a partir do centro) e escala no pivô */
+    this.dx = 0;
+    this.vx = 0;
+    this.sz = 1;
+    this.lean = 0;
+    this.px = 0;      // x do pivô na tela (já com pose)
+    this.lightX = 0;  // centro da luz da água
+    this.lightBuilt = NaN;
+
     this.rings = [];
     this.streaks = [];
     this.spray = [];
@@ -122,6 +145,8 @@ export class RiverScene {
 
   resize(W, H, dpr = 1) {
     this.L = computeLayout(W, H);
+    this.px = this.L.swanX + this.L.S / 2 + this.dx;
+    this.lightX = this.L.cx + this.dx * LIGHT_FOLLOW;
     this.dpr = Math.min(dpr, this.lite ? 1.5 : 2);
     this.fdpr = Math.min(dpr, 1.5);
     this.back.width = Math.round(W * this.dpr);
@@ -168,8 +193,29 @@ export class RiverScene {
     const uW = Math.pow((waterY - horizonY) / (bottom - horizonY), 1 / 1.75);
     this.sWater = 0.18 + 0.82 * uW;
 
-    this.coreGrad = edgeGradient(this.b, W, FOAM);
-    this.glowGrad = edgeGradient(this.b, W, CYAN);
+    this.lightBuilt = NaN;
+    this.buildLight(W / 2 + this.dx * LIGHT_FOLLOW);
+  }
+
+  /* Degradês das linhas d'água, centrados no ponto de luz */
+  buildLight(at) {
+    if (Math.abs(at - this.lightBuilt) < 1.5) return;
+    const { W } = this.L;
+    this.lightBuilt = at;
+    this.coreGrad = edgeGradient(this.b, W, FOAM, at);
+    this.glowGrad = edgeGradient(this.b, W, CYAN, at);
+  }
+
+  /* x na tela de um ponto do viewBox sobre a linha d'água, com viagem e escala */
+  hullX(vbX) {
+    const L = this.L;
+    return this.px + (vbX * L.scale - L.S / 2) * this.sz;
+  }
+
+  /* y na tela de uma altura do viewBox (a escala pivota na linha d'água) */
+  bodyY(vbY) {
+    const L = this.L;
+    return L.waterY + (vbY - SWAN.waterline) * L.scale * this.sz + this.pose.y * this.sz;
   }
 
   buildSprites() {
@@ -267,12 +313,17 @@ export class RiverScene {
    * Avança a simulação. `swim` (0–1) é a intensidade do nado/vento,
    * `boost` (0–1) a velocidade do scroll e `presence` (0–1) o quanto o cisne
    * já existe na cena (só ondula a água depois de desenhado).
+   * `x`, `vx`, `ax` são a viagem horizontal do cisne (px, px/s, px/s²) e
+   * `size` a escala dele no pivô da linha d'água.
    */
-  step(dt, { swim = 0, boost = 0, presence = 1 } = {}) {
+  step(dt, { swim = 0, boost = 0, presence = 1, x = 0, vx = 0, ax = 0, size = 1 } = {}) {
     const L = this.L;
     if (!L) return this.pose;
     const I = swim;
     const k = L.k;
+    this.dx = x;
+    this.vx = vx;
+    this.sz = size;
 
     this.t += dt;
     this.I = I;
@@ -289,6 +340,21 @@ export class RiverScene {
     p.x = (Math.sin(ph + 0.6) * 3.5 - (this.gust - 0.68) * 6) * I * k;
     p.rot = Math.sin(ph - 0.8) * lerp(0.4, 1.5, I) + 0.5 * I;
     p.skew = Math.sin(ph + 1.5) * lerp(0.25, 1.15, I);
+
+    /* Viagem: acelerando, o corpo inclina para a frente; freando (ou
+       empurrado pela correnteza), para trás. O pescoço fica um pouco para
+       trás do movimento. A inclinação é filtrada — a aceleração da mola
+       salta quando o alvo muda, o corpo não. */
+    const lean = Math.max(-1, Math.min(1, ax / (1500 * k)));
+    this.lean += (lean - this.lean) * (1 - Math.exp(-dt * 4.5));
+    const trail = Math.max(-1, Math.min(1, vx / (560 * k)));
+    p.rot += this.lean * 2.8;
+    p.skew += trail * 2;
+    p.y += Math.abs(trail) * 1.2 * k; // o casco afunda um pouco em velocidade
+
+    this.px = L.swanX + L.S / 2 + x + p.x * size;
+    this.lightX = L.cx + x * LIGHT_FOLLOW;
+    this.buildLight(this.lightX);
 
     this.energy *= Math.exp(-dt * 1.5);
     this.flash *= Math.exp(-dt * 2.4);
@@ -307,9 +373,9 @@ export class RiverScene {
     this.energy = Math.min(1.6, this.energy + strength);
     if (final) this.flash = 1;
     this.rings.push({
-      x: L.cx + this.pose.x,
+      x: this.hullX(SWAN.centerX),
       y: L.waterY + 2,
-      r0: SWAN.hullHalf * L.scale * 0.9,
+      r0: SWAN.hullHalf * L.scale * this.sz * 0.9,
       grow: 150 * L.k,
       life: 2.6,
       age: 0,
@@ -330,15 +396,16 @@ export class RiverScene {
       if (r.age >= r.life) this.rings.splice(i, 1);
     }
 
-    /* Calmaria: anéis lentos ao redor do casco (no nado, a esteira assume) */
-    if (presence < 0.6 || I > 0.35) return;
+    /* Calmaria: anéis lentos ao redor do casco (no nado, a esteira assume;
+       viajando, as marolas da popa) */
+    if (presence < 0.6 || I > 0.35 || Math.abs(this.vx) > 60 * k) return;
     this.ringClock -= dt;
     if (this.ringClock > 0) return;
     this.ringClock = 2.7;
     this.rings.push({
-      x: L.cx + this.pose.x,
+      x: this.hullX(SWAN.centerX),
       y: L.waterY + 2,
-      r0: SWAN.hullHalf * L.scale,
+      r0: SWAN.hullHalf * L.scale * this.sz,
       grow: 34 * k,
       life: 4.6,
       age: 0,
@@ -419,7 +486,7 @@ export class RiverScene {
     }
 
     if (I < 0.2) return;
-    const chestX = L.swanX + SWAN.chestX * L.scale + this.pose.x;
+    const chestX = this.hullX(SWAN.chestX);
     this.sprayClock -= dt * I * (this.lite ? 14 : 26) * (0.7 + 0.6 * this.gust);
     while (this.sprayClock <= 0) {
       this.sprayClock += 1;
@@ -484,6 +551,7 @@ export class RiverScene {
     this.drawWater(b, water, I);
     this.drawRings(b);
     this.drawWake(b, presence, I);
+    this.drawDrift(b, presence);
     this.eraseSwan(b, presence);
 
     /* Luz emitida pelo cisne e o que acontece na linha d'água */
@@ -652,7 +720,8 @@ export class RiverScene {
   /* Cristas que brilham quando o vento agita a água */
   drawGlints(ctx, reveal, I) {
     if (I < 0.03 || reveal < 1) return;
-    const { W, cx, k } = this.L;
+    const { W, k } = this.L;
+    const cx = this.lightX;
     const t = this.t;
     ctx.strokeStyle = `rgb(${FOAM})`;
     ctx.lineWidth = 1.3;
@@ -688,18 +757,20 @@ export class RiverScene {
   /* Reflexo fatiado em faixas com deslocamento senoidal — a água "quebra" a imagem */
   drawReflection(ctx, alpha, I) {
     if (alpha <= 0.01) return;
-    const { S, swanX, waterY, k } = this.L;
+    const { S, waterY, k } = this.L;
     const { canvas, h } = this.reflection;
     const p = this.pose;
     const t = this.t;
     const dpr = this.dpr;
     const band = 2;
     const squash = 0.92;
-    const amp = lerp(1.6, 8, I) * k;
+    /* viajando, a água arrasta o reflexo um pouco mais */
+    const amp = (lerp(1.6, 8, I) + Math.min(5, Math.abs(this.vx) / 90)) * k / this.sz;
 
     ctx.save();
     /* espelho da pose: rotação e inclinação invertidas, balanço oposto */
-    ctx.translate(swanX + S / 2 + p.x, waterY - p.y);
+    ctx.translate(this.px, waterY - p.y * this.sz);
+    ctx.scale(this.sz, this.sz);
     ctx.rotate(-p.rot * DEG);
     ctx.transform(1, 0, Math.tan(-p.skew * DEG), 1, 0, 0);
     for (let r = 0; r < h; r += band) {
@@ -739,9 +810,9 @@ export class RiverScene {
   drawWake(ctx, presence, I) {
     const a = presence * smoothstep(clamp01((I - 0.1) / 0.6));
     if (a <= 0.01) return;
-    const { k, scale, swanX, waterY, W } = this.L;
+    const { k, waterY, W } = this.L;
     const t = this.t;
-    const x0 = swanX + SWAN.chestX * scale + this.pose.x - 4 * k;
+    const x0 = this.hullX(SWAN.chestX) - 4 * k;
     const len = Math.min(W * 0.46, 640 * k);
     const near = 0.13;  // braço que vem na direção da câmera
     const far = -0.045; // braço que se afasta, achatado pela perspectiva
@@ -787,17 +858,45 @@ export class RiverScene {
     }
   }
 
+  /* Marolas da viagem: empurrado pela correnteza (para a esquerda), a popa
+     abre arcos na água; avançando sem remar, a proa. Somem com a velocidade. */
+  drawDrift(ctx, presence) {
+    const L = this.L;
+    const { k, waterY } = L;
+    const m = presence * smoothstep(clamp01((Math.abs(this.vx) - 25 * k) / (260 * k)));
+    if (m <= 0.01) return;
+    const t = this.t;
+    const dir = Math.sign(this.vx); // −1 indo para a esquerda
+    const lead = this.hullX(dir < 0 ? SWAN.tailX : SWAN.chestX) + dir * 6 * k;
+    ctx.strokeStyle = `rgb(${FOAM})`;
+    for (let i = 0; i < 3; i++) {
+      /* arcos que nascem na ponta e ficam para trás, abrindo e sumindo */
+      const q = (t * 1.6 + i / 3) % 1;
+      const rx = (10 + q * 46) * k * this.sz;
+      const ry = (2 + q * 5) * k * this.sz;
+      ctx.globalAlpha = m * 0.55 * (1 - q) * Math.min(1, q * 6);
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      /* a metade aberta do arco aponta para o movimento */
+      const x = lead - dir * q * 18 * k;
+      if (dir < 0) ctx.ellipse(x, waterY + 1.5, rx, ry, 0, 0.55 * Math.PI, 1.45 * Math.PI, true);
+      else ctx.ellipse(x, waterY + 1.5, rx, ry, 0, -0.45 * Math.PI, 0.45 * Math.PI, true);
+      ctx.stroke();
+    }
+  }
+
   /* Recorta o que está atrás do corpo do cisne (aplica a mesma pose do SVG) */
   eraseSwan(ctx, alpha) {
     if (alpha <= 0.01) return;
-    const { S, swanX, waterY, scale } = this.L;
+    const { S, waterY, scale } = this.L;
     const { canvas, w, h, pad } = this.occluder;
     const p = this.pose;
     ctx.save();
     ctx.globalCompositeOperation = 'destination-out';
     ctx.globalAlpha = alpha;
     /* mesma origem do transform-origin do SVG: centro da caixa, na linha d'água */
-    ctx.translate(swanX + S / 2 + p.x, waterY + p.y);
+    ctx.translate(this.px, waterY + p.y * this.sz);
+    ctx.scale(this.sz, this.sz);
     ctx.rotate(p.rot * DEG);
     ctx.transform(1, 0, Math.tan(p.skew * DEG), 1, 0, 0);
     ctx.drawImage(canvas, -S / 2 - pad, -SWAN.waterline * scale - pad, w, h);
@@ -809,11 +908,13 @@ export class RiverScene {
     const amt = a * (1 + 0.6 * this.energy);
     if (amt <= 0.01) return;
 
-    /* aura do cisne — no nado ela se alonga para trás, como um rastro de luz */
-    const R = L.S * 0.66;
+    /* aura do cisne — no nado ela se alonga para trás, como um rastro de luz;
+       viajando, fica um pouco atrás do corpo */
+    const R = L.S * 0.66 * this.sz;
+    const lag = Math.max(-1, Math.min(1, this.vx / (560 * L.k)));
     ctx.save();
-    ctx.translate(L.cx + this.pose.x - I * L.S * 0.04, L.swanY + SWAN.bodyY * L.scale + this.pose.y);
-    ctx.scale(1 + 0.12 * I, 1);
+    ctx.translate(this.hullX(SWAN.centerX) - (I * 0.04 + lag * 0.05) * L.S * this.sz, this.bodyY(SWAN.bodyY));
+    ctx.scale(1 + 0.12 * I + 0.1 * Math.abs(lag), 1);
     const g = ctx.createRadialGradient(0, 0, 0, 0, 0, R);
     g.addColorStop(0, `rgba(${CYAN}, ${0.22 * amt})`);
     g.addColorStop(0.45, `rgba(${CYAN}, ${0.09 * amt})`);
@@ -824,9 +925,9 @@ export class RiverScene {
     ctx.restore();
 
     /* poça de luz refletida na água */
-    const R2 = L.S * 0.95;
+    const R2 = L.S * 0.95 * this.sz;
     ctx.save();
-    ctx.translate(L.cx, L.waterY + L.H * 0.012);
+    ctx.translate(this.hullX(SWAN.centerX), L.waterY + L.H * 0.012);
     ctx.scale(1, 0.17);
     const g2 = ctx.createRadialGradient(0, 0, 0, 0, 0, R2);
     g2.addColorStop(0, `rgba(${CYAN}, ${0.14 * amt})`);
@@ -841,10 +942,10 @@ export class RiverScene {
   drawContact(ctx, a, I) {
     if (a <= 0.01) return;
     const L = this.L;
-    const { k, scale, swanX, waterY } = L;
+    const { k, waterY } = L;
     const t = this.t;
-    const x0 = swanX + SWAN.tailX * scale + this.pose.x - 20 * k;
-    const x1 = swanX + SWAN.chestX * scale + this.pose.x + 16 * k;
+    const x0 = this.hullX(SWAN.tailX) - 20 * k * this.sz;
+    const x1 = this.hullX(SWAN.chestX) + 16 * k * this.sz;
 
     const g = ctx.createLinearGradient(x0, 0, x1, 0);
     g.addColorStop(0, `rgba(${FOAM}, 0)`);
@@ -865,7 +966,7 @@ export class RiverScene {
     ctx.stroke();
 
     if (I > 0.05) {
-      const chest = swanX + SWAN.chestX * scale + this.pose.x;
+      const chest = this.hullX(SWAN.chestX);
       const beat = 0.6 + 0.4 * Math.sin(this.bobPhase * 2);
       ctx.strokeStyle = `rgb(${FOAM})`;
       ctx.lineWidth = 1.2;
@@ -939,8 +1040,9 @@ export class RiverScene {
     if (this.flash < 0.01) return;
     const L = this.L;
     const R = Math.max(L.W, L.H) * 0.6;
-    const y = L.swanY + SWAN.bodyY * L.scale;
-    const g = ctx.createRadialGradient(L.cx, y, 0, L.cx, y, R);
+    const x = this.hullX(SWAN.centerX);
+    const y = this.bodyY(SWAN.bodyY);
+    const g = ctx.createRadialGradient(x, y, 0, x, y, R);
     g.addColorStop(0, `rgba(${CYAN}, ${0.2 * this.flash})`);
     g.addColorStop(1, `rgba(${CYAN}, 0)`);
     ctx.globalAlpha = 1;

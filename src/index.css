@@ -858,13 +858,46 @@ button {
 }
 
 /* Swan box — placed in JS from the shared layout. The mask sinks the hull
-   into the water right at the waterline (805/1024 of the viewBox ≈ 78.6%). */
+   into the water right at the waterline (805/1024 of the viewBox ≈ 78.6%).
+   Its transform is the journey (JS: translate + scale), pivoting on the
+   waterline so the swan never rises or sinks while it travels. */
 .swan-river-swan {
   position: absolute;
   z-index: 1;
   pointer-events: none;
+  transform-origin: 50% 78.6%;
+  will-change: transform;
   -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 77.4%, transparent 79.2%);
   mask-image: linear-gradient(180deg, #000 0%, #000 77.4%, transparent 79.2%);
+}
+
+/* Stage light — a soft pool behind the content at center, lit while an act
+   is on stage. Sits under the swan, so it never veils the stroke. */
+.swan-river-stage {
+  position: absolute;
+  left: var(--river-stage-x, 50%);
+  top: var(--river-stage-y, 45%);
+  z-index: 0;
+  width: var(--river-stage-w, 900px);
+  height: var(--river-stage-h, 520px);
+  translate: -50% -50%;
+  pointer-events: none;
+  background:
+    radial-gradient(closest-side, rgba(131, 223, 233, 0.075), rgba(131, 223, 233, 0.025) 55%, transparent),
+    radial-gradient(closest-side, rgba(5, 7, 8, 0.55), transparent 85%);
+  opacity: 0;
+  transform: scale(0.88);
+  transition:
+    opacity 1.1s ease,
+    transform 1.6s var(--ease-swan);
+}
+
+.swan-river-stage.is-lit {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 1.6s ease 0.15s,
+    transform 2.2s var(--ease-swan) 0.15s;
 }
 
 /* Swim pose pivots on the waterline, so the hull stays seated in the water */
@@ -882,7 +915,9 @@ button {
   overflow: visible;
 }
 
-/* ----- Acts — carried in by the wind, centered above the swan ----- */
+/* ----- Acts — carried in by the wind to center stage. JS places the block
+   (--river-text-x/y) and sets its measure (--river-text-w): over the cards
+   when the swan is parked at the left, above the swan on narrow screens. */
 .swan-river-acts {
   position: absolute;
   top: var(--river-text-y, 22%);
@@ -895,8 +930,8 @@ button {
 .swan-river-act {
   position: absolute;
   top: 0;
-  left: 50%;
-  width: min(100% - 2rem, 760px);
+  left: var(--river-text-x, 50%);
+  width: var(--river-text-w, min(100% - 2rem, 760px));
   transform: translate(-50%, -50%);
   display: flex;
   flex-direction: column;
@@ -909,9 +944,15 @@ button {
   font-family: 'Sora', sans-serif;
   font-weight: 800;
   font-size: clamp(2rem, 3.6vw, 3.4rem);
-  line-height: 0.95;
+  line-height: 1;
   letter-spacing: -0.04em;
   margin: 0;
+  text-wrap: balance;
+}
+
+/* A word never breaks apart; long acts wrap between words */
+.swan-river-word {
+  display: inline-block;
   white-space: nowrap;
 }
 
@@ -1354,6 +1395,12 @@ button {
   z-index: 2;
 }
 
+/* Center stage (swan parked at the left): the pair reads as one spread, so
+   both cards keep the same left-aligned measure */
+.swan-river-sticky.is-content-wide .swan-river-card--right {
+  text-align: left;
+}
+
 /* Narrow scenes: the pair moves below the waterline, side by side */
 .swan-river-sticky.is-cards-stacked .swan-river-pair {
   inset: auto;
@@ -1560,6 +1607,8 @@ button {
   opacity: 1;
 }
 
+/* margin-top: auto — titles may wrap to different heights; the pairs still
+   line up across the columns */
 .swan-river-acts--static .swan-river-pair {
   position: relative;
   inset: auto;
@@ -1567,7 +1616,8 @@ button {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1.25rem;
   width: 100%;
-  margin-top: 1.5rem;
+  margin-top: auto;
+  padding-top: 1.5rem;
 }
 
 .swan-river-acts--static .swan-river-card {
