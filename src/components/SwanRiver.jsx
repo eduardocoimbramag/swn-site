@@ -1,6 +1,17 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  FiArrowRight,
+  FiMaximize2,
+  FiMinimize2,
+  FiPause,
+  FiPlay,
+  FiRotateCcw,
+  FiVolume2,
+  FiVolumeX,
+  FiX
+} from 'react-icons/fi';
 import { SWAN_PATH } from './svg/BrandSwan';
-import CompassStar from './svg/CompassStar';
 import usePrefersReducedMotion from '../hooks/usePrefersReducedMotion';
 import { RiverScene, clamp01, lerp, segment, smoothstep } from '../lib/riverScene';
 
@@ -19,59 +30,51 @@ import { RiverScene, clamp01, lerp, segment, smoothstep } from '../lib/riverScen
  *                     desacelerando, até o canto esquerdo — na mesma linha
  *                     d'água. Enquanto ele se afasta, o conteúdo novo chega
  *                     ao centro: a palavra trazida pelo vento, a legenda e
- *                     o par de cards.
+ *                     a peça do ato (o card de métricas ou o vídeo), cuja
+ *                     moldura neon é desenhada pela luz que vem do cisne.
  *                 Só quando o cisne estaciona e a palavra assenta o scroll
  *                 é liberado.
  *
  * Tudo roda num único requestAnimationFrame imperativo (canvas + estilos
- * escritos direto no DOM) — nenhum re-render do React por frame.
+ * escritos direto no DOM) — nenhum re-render do React por frame. O player
+ * do vídeo é a exceção: abre sobre a página e pausa o rio enquanto toca.
  */
 
-/* `cards`: o par exibido no centro em cada ato — [esquerda, direita].
-   `image` (opcional): foto vertical (~3:4) que preenche o card, com o texto
-   sobre um degradê na base. Para as definitivas, coloque os arquivos em
-   /public/about/ (ex.: '/about/quem-somos-1.webp', 680×900) e descreva-as em
-   `imageAlt`. Sem `image`, o card volta ao vidro original. */
-const demoImage = (seed) => `https://picsum.photos/seed/swn-${seed}/680/900.webp`;
-
+/* Cada ato tem uma peça abaixo da legenda:
+   `stats` — card de métricas; o contador sobe como um odômetro neon.
+   `video` — vídeo de apresentação. Em cena toca o `teaser` (mudo, em loop);
+   o clique abre o player com `sources` (o vídeo completo, com som). Enquanto
+   o vídeo definitivo não chega, `sources` fica vazio e o player usa o teaser.
+   Para trocar: coloque os arquivos em /public/video/ e preencha `sources`
+   (ex.: [{ src: '/video/swn-apresentacao.mp4', type: 'video/mp4' }]),
+   `duration` (ex.: '1:30') e, se houver, `captions` (legenda .vtt). */
 const ACTS = [
   {
     num: '01',
     word: 'Quem somos?',
     caption: 'Agência para marcas que querem performar.',
-    cards: [
-      {
-        title: 'Do improviso à sofisticação.',
-        image: demoImage('studio'),
-        imageAlt: '',
-        text: 'Criamos softwares, sites e experiências digitais para empresas que querem trocar o amadorismo por um padrão de entrega à altura da própria marca.'
-      },
-      {
-        title: 'Beleza de cisne. Precisão de relojoaria.',
-        image: demoImage('craft'),
-        imageAlt: '',
-        text: 'Cada projeto nasce de um briefing claro e termina em um código limpo e eficiente. Ambos arquitetados em conjunto pela nossa equipe, sem nenhuma ponta solta.'
-      }
+    stats: [
+      { value: 40, prefix: '+', label: 'Projetos entregues' },
+      { value: 100, suffix: '%', label: 'Sob medida, sem template' },
+      { value: 3, label: 'Especialistas, um só time' }
     ]
   },
   {
     num: '02',
     word: 'O que muda para você?',
     caption: 'Resultado.',
-    cards: [
-      {
-        title: 'Um dos seus maiores ativos',
-        image: demoImage('growth'),
-        imageAlt: '',
-        text: 'Estrutura e excelência. Melhorando seus processos, captação ou conversão.'
-      },
-      {
-        title: 'O que o tempo confirma, não desmonta',
-        image: demoImage('timeless'),
-        imageAlt: '',
-        text: 'Projetos sólidos. O que nasce de critério não volta para a mesa depois. Passado um ano, você olha e ainda concorda com tudo, atemporal.'
-      }
-    ]
+    video: {
+      title: 'Vídeo de apresentação da SWN Studio',
+      label: 'Apresentação',
+      poster: '/video/swn-poster.webp',
+      teaser: [
+        { src: '/video/swn-teaser.webm', type: 'video/webm' },
+        { src: '/video/swn-teaser.mp4', type: 'video/mp4' }
+      ],
+      sources: [],
+      duration: '',
+      captions: ''
+    }
   }
 ];
 
@@ -130,8 +133,8 @@ const DRIFT_W = 1.5;       // ω levado pela correnteza até a esquerda (~3s)
 const SURGE_HOLD = 1.5;    // tempo mínimo da arrancada (no 1º ponto: remando no lugar)
 const CENTERED = 0.015;    // fração da viagem que já conta como "no centro"
 const TEXT_AT = 0.16;      // deriva em que a palavra começa a chegar
-const CARDS_AT = 0.55;     // deriva mínima para os cards surgirem…
-const CARDS_TEXT = 0.6;    // …com a palavra já assim de dentro
+const FEATURE_AT = 0.55;   // deriva mínima para a peça do ato surgir…
+const FEATURE_TEXT = 0.6;  // …com a palavra já assim de dentro
 const PARKED = 0.93;       // deriva em que a chegada pulsa na água
 const RELEASE_DRIFT = 0.9; // o último trecho da deriva acontece já com o scroll livre
 const PARK_SCALE_COMPACT = 0.8; // no celular o cisne recua menor para o canto
@@ -142,33 +145,109 @@ const RELEASE_SWIM = SWIM_SETTLE + 0.12;
 const LOCK_MAX_S = 9;
 const SCROLL_KEYS = new Set([' ', 'Spacebar', 'PageDown', 'PageUp', 'ArrowDown', 'ArrowUp', 'Home', 'End']);
 
-/* Cards */
-const CARD_DRIFT = 36;     // px que a correnteza desloca o card na entrada/saída
-const CARD_OUT_S = 0.9;    // depois disso o par que saiu volta ao estado inicial
-const CARD_MAX_W = 340;
-const CARD_GAP = 18;       // entre os dois cards, no centro
-const CARD_MIN_W = 230;    // abaixo disso o par desce para baixo da água
-const CARD_IDEAL_W = 290;  // largura buscada no centro (desloca o bloco se preciso)
-const CARD_WIDE_MIN_H = 260; // card com foto mais baixo que isso: desce também
-const CARD_RATIO_WIDE = 1.22; // card com foto no centro: retrato (altura / largura)
-const CARD_PHOTO_MIN = 0.42; // foto visível acima da copy, em fração da largura
-const CARD_RATIO = 1.1;    // card com foto empilhado
-const CARD_MIN_H = 110;    // piso do card com foto (empilhado, telas baixas)
-const CARD_TEXT_MIN_H = 170; // abaixo disso o card com foto mostra só o título
-const CARD_STACK_MAX_W = 600; // largura do par empilhado (CSS: .is-cards-stacked)
-const CARD_STACK_GAP = 12;
-const CONTENT_MIN_W = CARD_MIN_W * 2 + CARD_GAP;
-const CONTENT_IDEAL_W = CARD_IDEAL_W * 2 + CARD_GAP;
-const CONTENT_MAX_W = CARD_MAX_W * 2 + CARD_GAP;
-const HAS_MEDIA = ACTS.some((act) => act.cards.some((card) => card.image));
+/* Peças (card de métricas · vídeo) */
+const FEATURE_DRIFT = 36;  // px que a correnteza desloca a peça na entrada/saída
+const FEATURE_OUT_S = 0.9; // depois disso a peça que saiu volta ao estado inicial
+/* Enquanto o cisne ainda deriva, a peça vem logo à frente do peito dele —
+   levada pela mesma correnteza — e nunca o cobre. O desvio sai do contorno
+   real do cisne na faixa de altura da peça e se dissolve suave ao zerar. */
+const DODGE_GAP = 18;      // px entre o cisne e a borda da peça
+const DODGE_SOFT = 28;     // px de transição até a posição de repouso
+const CONTENT_MIN_W = 440; // abaixo disso a peça desce para baixo da linha d'água
+const CONTENT_IDEAL_W = 600; // largura buscada no centro (desloca o bloco se preciso)
+const CONTENT_MAX_W = 760;
+const STATS_MAX_W = 640;
+const STACK_MAX_W = 600;   // largura da peça empilhada (celular / retrato)
+const VIDEO_MIN_W = 400;   // vídeo mais estreito que isso no centro: desce também
+const VIDEO_STACK_MIN_W = 220;
+/* Tela baixa e deitada (celular na horizontal): abaixo da água não cabe
+   nada, então a peça fica ao lado do cisne mesmo menor */
+const SHORT_H = 560;
+const CONTENT_MIN_W_SHORT = 360;
+const VIDEO_MIN_W_SHORT = 240;
+/* raio e moldura (bezel) em px — o JS escreve as variáveis do CSS, então
+   a linha neon e a caixa usam sempre os mesmos números */
+const SHAPE = {
+  stats: { r: 22, rStack: 16 },
+  video: { r: 24, rStack: 18, bezel: 7, bezelStack: 5 }
+};
+
+/* Contador do card de métricas — um odômetro: cada casa é uma fita de
+   dígitos; a das dezenas só gira enquanto a das unidades vai do 9 ao 0 */
+const REEL = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+const REEL_STEP = 1.1;     // altura de cada dígito na fita (em; CSS: .river-reel-digit)
+const COUNT_AT = 0.55;     // s depois de o card surgir
+const COUNT_STEP = 0.16;   // atraso entre uma métrica e a seguinte
+const COUNT_S = 2.5;       // duração da contagem
+const easeCount = (x) => 1 - Math.pow(1 - x, 4.4);
+
+const TEASER_AT = 1.1;     // s depois de o vídeo surgir: o teaser começa a rodar
+
 const SWAN_EXTENT = [119, 886]; // laterais do cisne no viewBox (fallback do getBBox)
 const SWAN_GLOW_PX = 8;    // o brilho do traço avança um pouco além do path
 const EDGE_MIN = 28;       // folga mínima até a borda da tela
-const SIDES = ['left', 'right'];
 
 const clampTo = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const easeOutQuart = (t) => 1 - Math.pow(1 - t, 4);
 const easeInExit = (t) => Math.pow(t, 2.2);
+
+/* Moldura neon em duas metades, ambas partindo do ponto mais perto do
+   cisne (meio da lateral esquerda — ou do topo, com a peça abaixo dele) e
+   se encontrando no lado oposto: a luz do cisne desenha a moldura. `loop`
+   é a volta inteira, para a luz que fica orbitando. Coordenadas em px,
+   com o traço inteiro dentro da caixa. */
+const neonPaths = (w, h, radius, fromTop) => {
+  const i = 0.75;
+  const x0 = i;
+  const y0 = i;
+  const x1 = w - i;
+  const y1 = h - i;
+  const r = Math.max(0, Math.min(radius - i, (x1 - x0) / 2, (y1 - y0) / 2));
+  const f = (n) => n.toFixed(2);
+  const xm = f(w / 2);
+  const ym = f(h / 2);
+  const arc = (sweep, x, y) => `A${f(r)} ${f(r)} 0 0 ${sweep} ${f(x)} ${f(y)}`;
+  if (fromTop) {
+    return {
+      a: `M${xm} ${f(y0)}H${f(x0 + r)}${arc(0, x0, y0 + r)}V${f(y1 - r)}${arc(0, x0 + r, y1)}H${xm}`,
+      b: `M${xm} ${f(y0)}H${f(x1 - r)}${arc(1, x1, y0 + r)}V${f(y1 - r)}${arc(1, x1 - r, y1)}H${xm}`,
+      loop: `M${xm} ${f(y0)}H${f(x1 - r)}${arc(1, x1, y0 + r)}V${f(y1 - r)}${arc(1, x1 - r, y1)}H${f(x0 + r)}${arc(1, x0, y1 - r)}V${f(y0 + r)}${arc(1, x0 + r, y0)}Z`
+    };
+  }
+  return {
+    a: `M${f(x0)} ${ym}V${f(y0 + r)}${arc(1, x0 + r, y0)}H${f(x1 - r)}${arc(1, x1, y0 + r)}V${ym}`,
+    b: `M${f(x0)} ${ym}V${f(y1 - r)}${arc(0, x0 + r, y1)}H${f(x1 - r)}${arc(0, x1, y1 - r)}V${ym}`,
+    loop: `M${f(x0)} ${ym}V${f(y0 + r)}${arc(1, x0 + r, y0)}H${f(x1 - r)}${arc(1, x1, y0 + r)}V${f(y1 - r)}${arc(1, x1 - r, y1)}H${f(x0 + r)}${arc(1, x0, y1 - r)}Z`
+  };
+};
+
+/* Escreve o odômetro de uma métrica para o valor (contínuo) `v`. A fita das
+   unidades gira com o valor; as casas acima só giram no "vai um". A casa
+   que ainda é zero à esquerda fica recolhida e se abre quando acende. O
+   borrão e o estiramento vêm da velocidade real da fita. */
+const writeOdometer = (stat, v, dt, settled) => {
+  for (const reel of stat.reels) {
+    const P = Math.pow(10, reel.place);
+    let w = v;
+    if (reel.place > 0) {
+      const whole = Math.floor(v / P);
+      w = whole + smoothstep(clamp01(v - whole * P - (P - 1)));
+    }
+    const speed = dt > 0 ? Math.abs(w - reel.w) / dt : 0;
+    reel.w = w;
+    reel.speed = settled ? 0 : reel.speed + (speed - reel.speed) * (1 - Math.exp(-dt * 16));
+    const blur = Math.min(4.2, reel.speed * 0.042);
+    const stretch = 1 + Math.min(0.2, reel.speed * 0.0014);
+    reel.strip.style.transform = `translate3d(0, ${(-(w % 10) * REEL_STEP).toFixed(4)}em, 0)`;
+    reel.strip.style.filter = blur > 0.15 ? `blur(${blur.toFixed(2)}px)` : '';
+    reel.el.style.transform = stretch > 1.004 ? `scaleY(${stretch.toFixed(3)})` : '';
+    if (reel.place > 0) {
+      const lit = smoothstep(clamp01(v - (P - 1)));
+      reel.el.style.maxWidth = lit >= 1 ? '' : `${(lit * 0.78).toFixed(3)}em`;
+      reel.el.style.opacity = lit >= 1 ? '' : lit.toFixed(3);
+    }
+  }
+};
 
 /* Qual texto o scroll pede neste momento (−1 = nenhum ainda) */
 const wantedAct = (p) => {
@@ -234,39 +313,578 @@ const writeGlyph = (el, st, g) => {
   el.style.filter = blur > 0.15 ? `blur(${blur.toFixed(2)}px)` : '';
 };
 
-const RiverCard = ({ card, side }) => (
-  <article className={`swan-river-card swan-river-card--${side}${card.image ? ' swan-river-card--media' : ''}`}>
-    <div className="swan-river-card-body">
-      <div className="swan-river-card-shell">
-        {card.image && (
-          <div className="swan-river-card-media">
-            <img
-              className="swan-river-card-img"
-              src={card.image}
-              alt={card.imageAlt || ''}
-              width="680"
-              height="900"
-              loading="lazy"
-              decoding="async"
-              draggable="false"
-            />
-          </div>
+/* ---------- Moldura neon ----------
+   Duas metades (a/b) desenhadas por "canetas" de luz — o mesmo gesto que
+   desenhou o cisne. O JS escreve os paths a cada medida (neonPaths); o
+   desenho em si é CSS, disparado por .is-shown na peça. As canetas só
+   existem enquanto desenham (o rio marca .is-drawn ao fim): um blur SVG
+   sobre um grupo vazio vira um quadrado preto no Chrome. `orbit`: depois
+   de pronta, uma luz continua dando a volta na moldura (só no vídeo).
+   `spotRef`: a borda acende perto do ponteiro — um degradê radial que o
+   card move até o mouse (só no card de métricas). */
+const NeonFrame = ({ orbit = false, spotRef = null }) => {
+  const uid = `neon${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+  const halves = (className) => (
+    <g className={className}>
+      <path data-neon="a" pathLength="1" />
+      <path data-neon="b" pathLength="1" />
+    </g>
+  );
+  return (
+    <svg className="river-neon" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id={`${uid}-ink`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.95" />
+          <stop offset="42%" stopColor="#83DFE9" />
+          <stop offset="100%" stopColor="#83DFE9" stopOpacity="0.72" />
+        </linearGradient>
+        <filter id={`${uid}-glow`} x="-20%" y="-20%" width="140%" height="140%">
+          <feGaussianBlur stdDeviation="3.2" />
+        </filter>
+        {spotRef && (
+          <radialGradient ref={spotRef} id={`${uid}-spot`} gradientUnits="userSpaceOnUse" cx="-400" cy="-400" r="150">
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="38%" stopColor="#A0ECF4" stopOpacity="0.85" />
+            <stop offset="100%" stopColor="#83DFE9" stopOpacity="0" />
+          </radialGradient>
         )}
-        <div className="swan-river-card-content">
-          <h4 className="swan-river-card-title">{card.title}</h4>
-          <p className="swan-river-card-text">{card.text}</p>
-        </div>
-      </div>
-      {/* a foto já dá vida ao card: a estrela fica só no card de vidro */}
-      {!card.image && (
-        <span className="swan-river-card-star" aria-hidden="true">
-          <span className="swan-river-card-flare" />
-          <CompassStar className="swan-river-card-star-icon" />
-        </span>
+      </defs>
+      <g filter={`url(#${uid}-glow)`}>{halves('river-neon-echo')}</g>
+      <g stroke={`url(#${uid}-ink)`}>{halves('river-neon-line')}</g>
+      <g className="river-neon-pens">
+        <g filter={`url(#${uid}-glow)`}>{halves('river-neon-pen river-neon-pen--glow')}</g>
+        {halves('river-neon-pen')}
+      </g>
+      {spotRef && (
+        <g className="river-neon-spot" stroke={`url(#${uid}-spot)`}>
+          <g filter={`url(#${uid}-glow)`}>
+            <path data-neon="loop" pathLength="1" className="river-neon-spot-glow" />
+          </g>
+          <path data-neon="loop" pathLength="1" className="river-neon-spot-line" />
+        </g>
       )}
+      {orbit && (
+        <g className="river-neon-orbit">
+          <path data-neon="loop" pathLength="1" className="river-neon-orbit-haze" filter={`url(#${uid}-glow)`} />
+          <path data-neon="loop" pathLength="1" className="river-neon-orbit-tail" />
+          <path data-neon="loop" pathLength="1" className="river-neon-orbit-head" />
+        </g>
+      )}
+    </svg>
+  );
+};
+
+/* ---------- Card de métricas (ato 1) ----------
+   Com mouse, uma luz acompanha o ponteiro por dentro do vidro e a moldura
+   neon acende por onde ele passa (as variáveis vão só para essas camadas). */
+const StatsCard = ({ stats, reduced = false }) => {
+  const glowRef = useRef(null);
+  const rimRef = useRef(null);
+  const onPointerMove = (e) => {
+    if (e.pointerType === 'touch') return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - r.left).toFixed(1);
+    const y = (e.clientY - r.top).toFixed(1);
+    glowRef.current?.style.setProperty('--mx', `${x}px`);
+    glowRef.current?.style.setProperty('--my', `${y}px`);
+    rimRef.current?.setAttribute('cx', x);
+    rimRef.current?.setAttribute('cy', y);
+  };
+  return (
+    <div className="river-stats" onPointerMove={onPointerMove}>
+      <span className="river-stats-glass" aria-hidden="true" />
+      <span ref={glowRef} className="river-stats-spot" aria-hidden="true" />
+      {!reduced && <NeonFrame spotRef={rimRef} />}
+      {!reduced && <span className="river-flares" aria-hidden="true" />}
+      <ul className="river-stats-list">
+        {stats.map((stat, k) => (
+          <li key={stat.label} className="river-stat" style={{ '--i': k }}>
+            <span className="river-stat-num" aria-hidden="true">
+              {stat.prefix && <span className="river-stat-affix">{stat.prefix}</span>}
+              {reduced ? (
+                <span className="river-stat-digits">{stat.value}</span>
+              ) : (
+                Array.from(String(stat.value), (_, idx) => (
+                  <span key={idx} className="river-reel">
+                    <span className="river-reel-strip">
+                      {REEL.map((d, j) => (
+                        <span key={j} className="river-reel-digit">
+                          {d}
+                        </span>
+                      ))}
+                    </span>
+                  </span>
+                ))
+              )}
+              {stat.suffix && <span className="river-stat-affix river-stat-affix--suffix">{stat.suffix}</span>}
+            </span>
+            <span className="swan-river-sr">{`${stat.prefix || ''}${stat.value}${stat.suffix || ''}`}</span>
+            <span className="river-stat-label">{stat.label}</span>
+          </li>
+        ))}
+      </ul>
     </div>
-  </article>
+  );
+};
+
+/* ---------- Vídeo de apresentação (ato 2) ----------
+   Em cena: pôster → teaser mudo em loop (o rio dá o play quando a moldura
+   termina de ser desenhada). O clique abre o player sobre a página. */
+const PlayGlyph = () => (
+  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+    <path d="M8.6 5.95v12.1c0 .7.77 1.13 1.37.76l9.55-6.05a.9.9 0 0 0 0-1.52L9.97 5.19c-.6-.37-1.37.06-1.37.76z" />
+  </svg>
 );
+
+const RiverVideo = ({ video, reduced = false }) => {
+  const [open, setOpen] = useState(false);
+  const frameRef = useRef(null);
+  const close = useCallback(() => setOpen(false), []);
+
+  return (
+    <>
+      <button
+        ref={frameRef}
+        type="button"
+        className="river-video"
+        data-river-stay=""
+        aria-haspopup="dialog"
+        aria-label={`Assistir: ${video.title}`}
+        onClick={() => setOpen(true)}
+      >
+        <span className="river-video-screen">
+          <img
+            className="river-video-poster"
+            src={video.poster}
+            alt=""
+            width="1280"
+            height="720"
+            loading="lazy"
+            decoding="async"
+            draggable="false"
+          />
+          {!reduced && (
+            <video
+              className="river-video-teaser"
+              muted
+              loop
+              playsInline
+              disablePictureInPicture
+              preload="none"
+              tabIndex={-1}
+              aria-hidden="true"
+              onPlaying={(e) => e.currentTarget.parentElement?.classList.add('is-playing')}
+            >
+              {video.teaser.map((s) => (
+                <source key={s.src} src={s.src} type={s.type} />
+              ))}
+            </video>
+          )}
+          <span className="river-video-shade" aria-hidden="true" />
+          <span className="river-video-sweep" aria-hidden="true" />
+          <span className="river-video-chip" aria-hidden="true">
+            <span className="river-video-dot" />
+            {video.label}
+          </span>
+          {video.duration && (
+            <span className="river-video-time" aria-hidden="true">
+              {video.duration}
+            </span>
+          )}
+          <span className="river-video-play" aria-hidden="true">
+            <span className="river-video-play-core">
+              <PlayGlyph />
+            </span>
+          </span>
+          <span className="river-video-blackout" aria-hidden="true" />
+        </span>
+        {!reduced && <NeonFrame orbit />}
+        {!reduced && <span className="river-flares" aria-hidden="true" />}
+      </button>
+      {open && <RiverPlayer video={video} originRef={frameRef} reduced={reduced} onClose={close} />}
+    </>
+  );
+};
+
+/* ---------- Player ----------
+   Abre sobre a página nascendo do próprio bloco do rio (FLIP) e volta para
+   ele ao fechar. Enquanto está aberto, o rio pausa (evento swn:river-hold) e
+   a página não rola. Controles próprios: some com o mouse parado, teclado
+   (Espaço/K, ←/→, M, F, Esc) e um cartão final com a CTA. */
+const PLAYER_R = 28;
+const IDLE_MS = 2600;
+
+const fmtTime = (s) => {
+  const n = Number.isFinite(s) && s > 0 ? Math.floor(s) : 0;
+  return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
+};
+
+const RiverPlayer = ({ video, originRef, reduced, onClose }) => {
+  const rootRef = useRef(null);
+  const stageRef = useRef(null);
+  const videoRef = useRef(null);
+  const trackRef = useRef(null);
+  const idleTimer = useRef(0);
+  const closing = useRef(false);
+  const scrubbing = useRef(false);
+  const [shown, setShown] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [ended, setEnded] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [idle, setIdle] = useState(false);
+  const [full, setFull] = useState(false);
+  const [time, setTime] = useState({ cur: 0, dur: 0 });
+  const sources = video.sources?.length ? video.sources : video.teaser;
+
+  /* Onde o palco precisa estar para coincidir com o bloco do rio. Medido
+     pelo layout (offset*), não pelo retângulo transformado — vale também se
+     o usuário fechar no meio da abertura. */
+  const flipFromOrigin = useCallback(() => {
+    const stage = stageRef.current;
+    const origin = originRef.current;
+    if (!stage || !origin || !stage.offsetWidth) return null;
+    const o = origin.getBoundingClientRect();
+    const w = stage.offsetWidth;
+    const h = stage.offsetHeight;
+    const s = o.width / w;
+    const r = parseFloat(getComputedStyle(origin).borderTopLeftRadius) || PLAYER_R;
+    return {
+      transform: `translate3d(${(o.left + o.width / 2 - (stage.offsetLeft + w / 2)).toFixed(2)}px, ${(o.top + o.height / 2 - (stage.offsetTop + h / 2)).toFixed(2)}px, 0) scale(${s.toFixed(4)})`,
+      radius: `${(r / s).toFixed(2)}px`
+    };
+  }, [originRef]);
+
+  /* o rio pausa e a página não rola enquanto o player está aberto */
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('swn:river-hold', { detail: { hold: true } }));
+    const block = (e) => {
+      if (e.cancelable) e.preventDefault();
+    };
+    window.addEventListener('wheel', block, { passive: false });
+    window.addEventListener('touchmove', block, { passive: false });
+    return () => {
+      window.removeEventListener('wheel', block);
+      window.removeEventListener('touchmove', block);
+      window.clearTimeout(idleTimer.current);
+      window.dispatchEvent(new CustomEvent('swn:river-hold', { detail: { hold: false } }));
+    };
+  }, []);
+
+  /* abertura: parte do bloco do rio e cresce até o centro */
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    const from = reduced ? null : flipFromOrigin();
+    if (stage && from) {
+      stage.style.transition = 'none';
+      stage.style.transform = from.transform;
+      stage.style.setProperty('--river-player-r', from.radius);
+      void stage.offsetWidth;
+      stage.style.transition = '';
+      stage.style.transform = '';
+      stage.style.removeProperty('--river-player-r');
+    }
+    rootRef.current?.focus({ preventScroll: true });
+    const id = requestAnimationFrame(() => setShown(true));
+    return () => cancelAnimationFrame(id);
+  }, [flipFromOrigin, reduced]);
+
+  /* o clique que abriu o player é o gesto que libera o som */
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = false;
+    v.play()?.catch?.(() => setPlaying(false));
+  }, []);
+
+  /* barra de progresso fluida: segue o vídeo a cada quadro enquanto toca */
+  useEffect(() => {
+    if (!playing) return undefined;
+    let raf = 0;
+    const step = () => {
+      const v = videoRef.current;
+      if (v && v.duration && !scrubbing.current) {
+        trackRef.current?.style.setProperty('--p', (v.currentTime / v.duration).toFixed(4));
+      }
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [playing]);
+
+  useEffect(() => {
+    const onFull = () => setFull(!!stageRef.current && document.fullscreenElement === stageRef.current);
+    document.addEventListener('fullscreenchange', onFull);
+    return () => document.removeEventListener('fullscreenchange', onFull);
+  }, []);
+
+  const wake = useCallback(() => {
+    setIdle(false);
+    window.clearTimeout(idleTimer.current);
+    idleTimer.current = window.setTimeout(() => setIdle(true), IDLE_MS);
+  }, []);
+
+  const close = useCallback(
+    (instant = false) => {
+      if (closing.current) return;
+      closing.current = true;
+      videoRef.current?.pause();
+      if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+      setShown(false);
+      const stage = stageRef.current;
+      const to = instant || reduced ? null : flipFromOrigin();
+      if (stage && to) {
+        stage.classList.add('is-returning');
+        stage.style.transform = to.transform;
+        stage.style.setProperty('--river-player-r', to.radius);
+      }
+      window.setTimeout(() => {
+        onClose();
+        if (!instant) originRef.current?.focus({ preventScroll: true });
+      }, to ? 620 : 300);
+    },
+    [flipFromOrigin, onClose, originRef, reduced]
+  );
+
+  const toggle = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused || v.ended) {
+      if (v.ended) v.currentTime = 0;
+      v.play()?.catch?.(() => {});
+    } else {
+      v.pause();
+    }
+  }, []);
+
+  const seekTo = useCallback((sec) => {
+    const v = videoRef.current;
+    if (!v || !Number.isFinite(v.duration) || !v.duration) return;
+    v.currentTime = clampTo(sec, 0, v.duration);
+    trackRef.current?.style.setProperty('--p', (v.currentTime / v.duration).toFixed(4));
+    setTime({ cur: v.currentTime, dur: v.duration });
+  }, []);
+
+  const seekFromPointer = (e) => {
+    const track = trackRef.current;
+    const v = videoRef.current;
+    if (!track || !v || !Number.isFinite(v.duration)) return;
+    const r = track.getBoundingClientRect();
+    seekTo(clamp01((e.clientX - r.left) / r.width) * v.duration);
+  };
+
+  const toggleMute = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    setMuted(v.muted);
+  };
+
+  const toggleFull = () => {
+    const stage = stageRef.current;
+    const v = videoRef.current;
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    } else if (stage?.requestFullscreen) {
+      stage.requestFullscreen().catch(() => {});
+    } else if (v?.webkitEnterFullscreen) {
+      v.webkitEnterFullscreen(); // iPhone: player nativo
+    }
+  };
+
+  const replay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    setEnded(false);
+    v.currentTime = 0;
+    v.play()?.catch?.(() => {});
+  };
+
+  const goContact = () => {
+    close(true);
+    window.setTimeout(() => document.getElementById('contact')?.scrollIntoView({ behavior: 'smooth' }), 80);
+  };
+
+  const onKeyDown = (e) => {
+    const v = videoRef.current;
+    const k = e.key;
+    e.stopPropagation(); // as teclas não chegam às travas de scroll do rio
+    if (k === 'Escape') {
+      e.preventDefault();
+      close();
+      return;
+    }
+    if (k === 'Tab') {
+      const items = Array.from(rootRef.current?.querySelectorAll('button, [href], [tabindex="0"]') || []).filter(
+        (el) => !el.disabled && el.getClientRects().length
+      );
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const at = document.activeElement;
+      if (e.shiftKey && (at === first || at === rootRef.current)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && at === last) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    const onButton = e.target instanceof Element && !!e.target.closest('button');
+    let handled = true;
+    if ((k === ' ' && !onButton) || k === 'k' || k === 'K') toggle();
+    else if (k === 'ArrowRight' && v) seekTo(v.currentTime + 5);
+    else if (k === 'ArrowLeft' && v) seekTo(v.currentTime - 5);
+    else if (k === 'm' || k === 'M') toggleMute();
+    else if (k === 'f' || k === 'F') toggleFull();
+    else if (!(SCROLL_KEYS.has(k) && !(k === ' ' && onButton))) handled = false;
+    if (handled) e.preventDefault();
+    wake();
+  };
+
+  const onProgress = (e) => {
+    const v = e.currentTarget;
+    if (!v.duration || !v.buffered.length) return;
+    trackRef.current?.style.setProperty('--b', (v.buffered.end(v.buffered.length - 1) / v.duration).toFixed(4));
+  };
+
+  const classes = [
+    'river-player',
+    shown && 'is-open',
+    playing && 'is-playing',
+    ended && 'is-ended',
+    idle && playing && 'is-idle',
+    full && 'is-full'
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return createPortal(
+    <div
+      ref={rootRef}
+      className={classes}
+      role="dialog"
+      aria-modal="true"
+      aria-label={video.title}
+      tabIndex={-1}
+      data-river-stay=""
+      onKeyDown={onKeyDown}
+      onPointerMove={wake}
+    >
+      <div className="river-player-backdrop" onClick={() => close()} aria-hidden="true" />
+      <div ref={stageRef} className="river-player-stage">
+        <div className="river-player-screen">
+          <video
+            ref={videoRef}
+            className="river-player-video"
+            playsInline
+            preload="auto"
+            poster={video.poster}
+            onClick={toggle}
+            onPlay={() => {
+              setPlaying(true);
+              setEnded(false);
+              wake();
+            }}
+            onPause={() => setPlaying(false)}
+            onEnded={() => {
+              setPlaying(false);
+              setEnded(true);
+              trackRef.current?.style.setProperty('--p', '1');
+            }}
+            onLoadedMetadata={(e) => setTime({ cur: 0, dur: e.currentTarget.duration })}
+            onTimeUpdate={(e) => setTime({ cur: e.currentTarget.currentTime, dur: e.currentTarget.duration })}
+            onProgress={onProgress}
+            onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
+          >
+            {sources.map((s) => (
+              <source key={s.src} src={s.src} type={s.type} />
+            ))}
+            {video.captions && <track kind="captions" src={video.captions} srcLang="pt-BR" label="Português" default />}
+          </video>
+
+          <button type="button" className="river-player-big" onClick={toggle} tabIndex={-1} aria-hidden="true">
+            <PlayGlyph />
+          </button>
+
+          <div className="river-player-bar">
+            <button type="button" className="river-player-btn" onClick={toggle} aria-label={playing ? 'Pausar' : 'Reproduzir'}>
+              {playing ? <FiPause size={18} /> : <FiPlay size={18} />}
+            </button>
+            <span className="river-player-time">
+              {fmtTime(time.cur)}
+              <span className="river-player-time-sep">/</span>
+              {fmtTime(time.dur)}
+            </span>
+            <div
+              ref={trackRef}
+              className="river-player-track"
+              role="slider"
+              tabIndex={0}
+              aria-label="Posição do vídeo"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(time.dur || 0)}
+              aria-valuenow={Math.round(time.cur)}
+              aria-valuetext={`${fmtTime(time.cur)} de ${fmtTime(time.dur)}`}
+              onPointerDown={(e) => {
+                scrubbing.current = true;
+                e.currentTarget.setPointerCapture?.(e.pointerId);
+                e.currentTarget.classList.add('is-scrubbing');
+                seekFromPointer(e);
+              }}
+              onPointerMove={(e) => scrubbing.current && seekFromPointer(e)}
+              onPointerUp={(e) => {
+                scrubbing.current = false;
+                e.currentTarget.classList.remove('is-scrubbing');
+              }}
+              onPointerCancel={(e) => {
+                scrubbing.current = false;
+                e.currentTarget.classList.remove('is-scrubbing');
+              }}
+            >
+              <span className="river-player-rail">
+                <span className="river-player-buffer" />
+                <span className="river-player-played" />
+                <span className="river-player-thumb" />
+              </span>
+            </div>
+            <button type="button" className="river-player-btn" onClick={toggleMute} aria-label={muted ? 'Ativar som' : 'Silenciar'}>
+              {muted ? <FiVolumeX size={18} /> : <FiVolume2 size={18} />}
+            </button>
+            <button
+              type="button"
+              className="river-player-btn"
+              onClick={toggleFull}
+              aria-label={full ? 'Sair da tela cheia' : 'Tela cheia'}
+            >
+              {full ? <FiMinimize2 size={17} /> : <FiMaximize2 size={17} />}
+            </button>
+          </div>
+
+          {ended && (
+            <div className="river-player-end">
+              <p className="river-player-end-kicker">SWN Studio</p>
+              <h3 className="river-player-end-title">Gostou do que viu?</h3>
+              <p className="river-player-end-text">Vamos desenhar o próximo passo da sua marca.</p>
+              <div className="river-player-end-actions">
+                <button type="button" className="btn-primary" data-river-nav="" onClick={goContact}>
+                  Solicitar proposta <FiArrowRight className="btn-arrow" size={16} />
+                </button>
+                <button type="button" className="river-player-replay" onClick={replay}>
+                  <FiRotateCcw size={15} /> Assistir de novo
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+        <button type="button" className="river-player-close" onClick={() => close()} aria-label="Fechar vídeo">
+          <FiX size={20} />
+        </button>
+      </div>
+    </div>,
+    document.body
+  );
+};
 
 /* Palavra do ato: cada letra viaja sozinha, mas as letras de uma mesma
    palavra não se separam na quebra de linha */
@@ -309,7 +927,7 @@ const SwanRiver = () => {
   const railFillRef = useRef(null);
   const markerRefs = useRef([]);
   const actRefs = useRef([]);
-  const pairRefs = useRef([]);
+  const featureRefs = useRef([]);
 
   useEffect(() => {
     const section = sectionRef.current;
@@ -329,6 +947,17 @@ const SwanRiver = () => {
     const tips = Array.from(tipsGroupRef.current.children);
     const lengths = strokes.map((el) => el.getTotalLength());
 
+    /* Contorno do cisne (pontos no viewBox, x/y intercalados): mede quanto
+       ele avança para a direita na faixa de altura de cada peça */
+    const swanPts = [];
+    strokes.forEach((el, i) => {
+      const n = Math.max(24, Math.ceil(lengths[i] / 6));
+      for (let k = 0; k <= n; k++) {
+        const pt = el.getPointAtLength((k / n) * lengths[i]);
+        swanPts.push(pt.x, pt.y);
+      }
+    });
+
     /* Laterais reais do cisne (viewBox), medidas do próprio path */
     let swanExtent = SWAN_EXTENT;
     try {
@@ -347,6 +976,8 @@ const SwanRiver = () => {
     const swan = { x: 0, v: 0, a: 0 };
     let parkX = 0;
     let parkScale = 1;
+    let pivotX = 0;     // centro da caixa do cisne (origem da escala), sem viagem
+    let wideLayout = false;
     let drift = 0; // 0 = no centro · 1 = estacionado à esquerda
     const flow = {
       goal: -1,      // ato para o qual a coreografia caminha
@@ -356,6 +987,17 @@ const SwanRiver = () => {
     };
 
     const swanSize = () => lerp(1, parkScale, drift);
+
+    /* Luz de palco: cada ato tem o próprio bloco, então ela acompanha o ato
+       que entra em cena */
+    let lay = [];
+    let lightAct = -1;
+    const placeLight = (i) => {
+      const l = lay[i];
+      if (!l) return;
+      sticky.style.setProperty('--river-stage-y', `${l.lightY.toFixed(1)}px`);
+      sticky.style.setProperty('--river-stage-h', `${Math.max(l.lightH, 160).toFixed(1)}px`);
+    };
 
     const measure = () => {
       const W = sticky.clientWidth;
@@ -379,6 +1021,7 @@ const SwanRiver = () => {
          da borda. A escala pivota no centro da caixa (transform-origin), na
          linha d'água — a altura do cisne na água não muda. ----- */
       const pivot = L.swanX + L.S / 2;
+      pivotX = pivot;
       const left0 = L.swanX + swanExtent[0] * L.scale - SWAN_GLOW_PX;
       const right0 = L.swanX + swanExtent[1] * L.scale + SWAN_GLOW_PX;
       const edge = L.compact ? Math.max(14, W * 0.035) : Math.max(EDGE_MIN, W * 0.04);
@@ -386,10 +1029,12 @@ const SwanRiver = () => {
       parkX = Math.min(0, edge - (pivot + (left0 - pivot) * parkScale));
       const parkedRight = pivot + parkX + (right0 - pivot) * parkScale;
 
-      /* ----- Conteúdo: palavra + legenda + par de cards, centralizado na
+      /* ----- Conteúdo: palavra + legenda + a peça do ato, centralizados na
          tela e sem encostar no cisne estacionado. Se não couber centrado,
-         ocupa a faixa à direita dele; se nem assim, o par desce para baixo
-         da linha d'água (empilhado) e a palavra fica sobre o cisne. ----- */
+         ocupa a faixa à direita dele; se nem assim (celular, retrato), a
+         peça desce para baixo da linha d'água e a palavra fica sobre o
+         cisne. Cada ato tem o próprio bloco: a palavra fica sempre logo
+         acima da sua peça, seja ela o card baixo ou o vídeo. ----- */
       const gap = clampTo(W * 0.035, 28, 64);
       const top = L.safeTop + 6;
       const floor = H - clampTo(H * 0.04, 20, 36) - 10 - 22; // acima da barra
@@ -407,88 +1052,123 @@ const SwanRiver = () => {
         contentW = Math.min(CONTENT_IDEAL_W, laneR - laneL);
         cx = clampTo(W / 2, laneL + contentW / 2, laneR - contentW / 2);
       }
-      let wide = contentW >= CONTENT_MIN_W;
 
-      let textY = 0;
-      let cardY = 0;
-      let cardW = 0;
-      let cardH = 0;
-      let lightY = 0;
-      let lightH = 0;
+      /* Tamanho da peça `i` numa largura e altura disponíveis. O vídeo é
+         16:9 (mais a moldura); o card tem a altura do próprio conteúdo,
+         medida já na largura final. */
+      const sizeFeature = (i, maxW, maxH, stacked) => {
+        const el = featureRefs.current[i];
+        if (ACTS[i].video) {
+          const bezel = stacked ? SHAPE.video.bezelStack : SHAPE.video.bezel;
+          let w = maxW;
+          let h = (w - bezel * 2) * (9 / 16) + bezel * 2;
+          if (h > maxH) {
+            h = Math.max(0, maxH);
+            w = (h - bezel * 2) * (16 / 9) + bezel * 2;
+          }
+          return { w, h, bezel, r: stacked ? SHAPE.video.rStack : SHAPE.video.r };
+        }
+        const w = Math.min(STATS_MAX_W, maxW);
+        el?.style.setProperty('--feat-w', `${w.toFixed(1)}px`);
+        return { w, h: el?.firstElementChild?.offsetHeight || 0, r: stacked ? SHAPE.stats.rStack : SHAPE.stats.r };
+      };
 
+      const layouts = [];
+      const short = H < SHORT_H && W > H;
+      const videoMinW = short ? VIDEO_MIN_W_SHORT : VIDEO_MIN_W;
+      let wide = contentW >= (short ? CONTENT_MIN_W_SHORT : CONTENT_MIN_W);
       if (wide) {
-        set('--river-text-x', cx);
-        set('--river-text-w', contentW);
         sticky.classList.add('is-content-wide');
-        sticky.classList.remove('is-cards-stacked', 'is-cards-tight');
-        const textH = Math.max(0, ...actRefs.current.map((el) => el?.offsetHeight || 0));
+        sticky.classList.remove('is-stacked', 'is-tight');
+        set('--river-text-w', contentW);
         const gapTC = clampTo(H * 0.045, 22, 44);
         const avail = floor - top;
-        const room = avail - textH - gapTC;
-        cardW = Math.min(CARD_MAX_W, (contentW - CARD_GAP) / 2);
-        set('--river-card-w', cardW);
-        if (HAS_MEDIA) {
-          /* retrato com a copy inteira na base e um bom pedaço da foto
-             acima dela — a altura sai da maior copy do par, já medida na
-             largura final */
-          const copyH = Math.max(
-            0,
-            ...pairRefs.current.flatMap((el) =>
-              Array.from(el?.querySelectorAll('.swan-river-card-content') || [], (c) => c.offsetHeight)
-            )
-          );
-          const need = copyH + cardW * CARD_PHOTO_MIN;
-          cardH = Math.min(room, Math.max(cardW * CARD_RATIO_WIDE, need));
-          wide = cardH >= Math.max(CARD_WIDE_MIN_H, copyH + 48);
-        } else {
-          cardH = Math.max(0, ...pairRefs.current.map((el) => el?.firstElementChild?.offsetHeight || 0));
-          wide = cardH <= room;
-        }
-        if (wide) {
+        for (let i = 0; i < ACTS.length; i++) {
+          const textH = actRefs.current[i]?.offsetHeight || 0;
+          const room = avail - textH - gapTC;
+          const f = sizeFeature(i, contentW, room, false);
+          if (f.h > room + 0.5 || (ACTS[i].video && f.w < videoMinW)) {
+            wide = false;
+            break;
+          }
           /* o bloco inteiro na altura útil, um pouco acima do meio */
-          const blockH = textH + gapTC + cardH;
+          const blockH = textH + gapTC + f.h;
           const blockTop = top + Math.max(0, (avail - blockH) * 0.38);
-          textY = blockTop + textH / 2;
-          cardY = blockTop + textH + gapTC + cardH / 2;
-          lightY = blockTop + blockH / 2;
-          lightH = blockH * 1.5;
-          const off = (cardW + CARD_GAP) / 2;
-          set('--river-card-lx', cx - off);
-          set('--river-card-rx', cx + off);
+          layouts[i] = {
+            ...f,
+            textY: blockTop + textH / 2,
+            y: blockTop + textH + gapTC,
+            lightY: blockTop + blockH / 2,
+            lightH: blockH * 1.5
+          };
         }
       }
 
       if (!wide) {
-        /* palavra centrada acima do cisne; par abaixo da linha d'água */
+        /* palavra centrada acima do cisne; peça abaixo da linha d'água */
         cx = W / 2;
         contentW = Math.min(W - 32, 760);
-        set('--river-text-x', cx);
-        set('--river-text-w', contentW);
         sticky.classList.remove('is-content-wide');
-        sticky.classList.add('is-cards-stacked');
-        const colW = (Math.min(W - 32, CARD_STACK_MAX_W) - CARD_STACK_GAP) / 2;
+        sticky.classList.add('is-stacked');
+        sticky.classList.toggle('is-tight', H - L.waterY < 230);
+        set('--river-text-w', contentW);
         const stackTop = L.waterY + clampTo(H * 0.035, 20, 36);
-        cardW = colW;
-        cardH = HAS_MEDIA ? Math.max(CARD_MIN_H, Math.min(colW * CARD_RATIO, floor - stackTop)) : 0;
-        textY = L.textY;
-        cardY = stackTop;
-        lightY = (textY + L.waterY) / 2;
-        lightH = (L.waterY - textY) * 1.6;
-        sticky.classList.toggle(
-          'is-cards-tight',
-          HAS_MEDIA ? cardH < CARD_TEXT_MIN_H : H - L.waterY < 210
-        );
+        const maxW = Math.min(W - 32, STACK_MAX_W);
+        for (let i = 0; i < ACTS.length; i++) {
+          const f = sizeFeature(i, maxW, floor - stackTop, true);
+          if (ACTS[i].video && f.w < VIDEO_STACK_MIN_W) {
+            /* tela baixa demais (celular deitado): o vídeo guarda um mínimo */
+            f.w = VIDEO_STACK_MIN_W;
+            f.h = (f.w - f.bezel * 2) * (9 / 16) + f.bezel * 2;
+          }
+          layouts[i] = {
+            ...f,
+            textY: L.textY,
+            y: stackTop + Math.max(0, (floor - stackTop - f.h) * 0.3),
+            lightY: (L.textY + L.waterY) / 2,
+            lightH: (L.waterY - L.textY) * 1.6
+          };
+        }
       }
 
-      set('--river-text-y', textY);
-      set('--river-card-w', Math.max(0, cardW));
-      set('--river-card-h', HAS_MEDIA ? cardH : 0);
-      set('--river-card-y', cardY);
+      /* Desvio do cisne (só com a peça ao lado dele, acima da água): o
+         ponto mais à direita do contorno na faixa de altura da peça, em px
+         a partir do pivô, e a folga que sobra à direita para a peça correr */
+      wideLayout = wide;
+      layouts.forEach((l) => {
+        l.left = cx - l.w / 2;
+        l.room = W - edge - (cx + l.w / 2);
+        l.reach = null;
+        if (!wide) return;
+        const y0 = (l.y - 12 - L.swanY) / L.scale;
+        const y1 = (l.y + l.h + 12 - L.swanY) / L.scale;
+        let maxX = -Infinity;
+        for (let k = 0; k < swanPts.length; k += 2) {
+          const py = swanPts[k + 1];
+          if (py >= y0 && py <= y1 && swanPts[k] > maxX) maxX = swanPts[k];
+        }
+        if (maxX > -Infinity) l.reach = L.swanX + maxX * L.scale - pivot + SWAN_GLOW_PX;
+      });
+
+      set('--river-text-x', cx);
       set('--river-water-y', L.waterY);
       set('--river-stage-x', cx);
-      set('--river-stage-y', lightY);
       set('--river-stage-w', contentW * 1.45);
-      set('--river-stage-h', Math.max(lightH, 160));
+      layouts.forEach((l, i) => {
+        actRefs.current[i]?.style.setProperty('--act-y', `${l.textY.toFixed(1)}px`);
+        const el = featureRefs.current[i];
+        if (!el) return;
+        el.style.setProperty('--feat-x', `${cx.toFixed(1)}px`);
+        el.style.setProperty('--feat-y', `${l.y.toFixed(1)}px`);
+        el.style.setProperty('--feat-w', `${l.w.toFixed(1)}px`);
+        el.style.setProperty('--feat-h', `${l.h.toFixed(1)}px`);
+        el.style.setProperty('--feat-r', `${l.r}px`);
+        if (l.bezel != null) el.style.setProperty('--bezel', `${l.bezel}px`);
+        const paths = neonPaths(l.w, l.h, l.r, !wide);
+        el.querySelectorAll('[data-neon]').forEach((p) => p.setAttribute('d', paths[p.dataset.neon]));
+      });
+      lay = layouts;
+      if (lightAct >= 0) placeLight(lightAct);
 
       /* parado (não no meio de uma viagem): acompanha o novo layout na hora */
       if (!flow.surge && Math.abs(swan.v) < 4) {
@@ -749,6 +1429,8 @@ const SwanRiver = () => {
     };
     const onClick = (e) => {
       if (!e.target.closest?.('a[href], button')) return;
+      /* o vídeo e o player não navegam — exceto a CTA do cartão final */
+      if (e.target.closest('[data-river-stay]') && !e.target.closest('[data-river-nav]')) return;
       navigating = true;
       release();
       clearTimeout(navTimer);
@@ -796,64 +1478,195 @@ const SwanRiver = () => {
       }
     };
 
-    /* ---------- Cards: um par por texto ----------
+    /* ---------- Peças: uma por texto (card de métricas · vídeo) ----------
        Surgem com o cisne já a caminho do canto e a palavra quase assentada;
-       saem assim que a próxima arrancada começa. A coreografia é CSS
-       (classes de estado); aqui só se decide quando e de que lado — a
-       correnteza vem de onde o texto veio. */
-    const pairs = pairRefs.current.map((el) => ({ el, leaving: false, since: 0 }));
-    let cardsOn = -1;
+       saem assim que a próxima arrancada começa. A coreografia visual é CSS
+       (classes de estado, a moldura neon se desenhando); aqui se decide
+       quando e de que lado — a correnteza vem de onde o texto veio — e
+       roda o que precisa de relógio: o odômetro e o play do teaser. */
+    const features = featureRefs.current.map((el, i) => ({
+      el,
+      body: el?.querySelector('.swan-river-feature-body') || null,
+      on: false,
+      leaving: false,
+      since: 0,
+      shownAt: -1, // instante em que entrou (−1 = fora de cena, zerada)
+      dodge: 0,    // px à direita, à frente do cisne que ainda deriva
+      complete: false, // todas as métricas já pousaram
+      teaser: el?.querySelector('.river-video-teaser') || null,
+      teaserOn: false,
+      stats: ACTS[i].stats
+        ? Array.from(el?.querySelectorAll('.river-stat') || [], (li, k) => {
+            const reels = Array.from(li.querySelectorAll('.river-reel'));
+            return {
+              li,
+              value: ACTS[i].stats[k].value,
+              x: -1,
+              landed: false,
+              reels: reels.map((reel, idx) => ({
+                el: reel,
+                strip: reel.firstElementChild,
+                place: reels.length - 1 - idx, // 0 = unidades
+                w: 0,
+                speed: 0
+              }))
+            };
+          })
+        : null
+    }));
+    let featureOn = -1;
+    let teasersPrimed = false;
+    let held = false; // o player do vídeo está aberto: o rio pausa
 
-    const showPair = (i) => {
-      const pair = pairs[i];
-      if (!pair?.el) return;
-      if (pair.leaving) {
-        pair.el.classList.remove('is-leaving'); // volta de onde estava
-        pair.leaving = false;
+    /* moldura pronta: as canetas saem de cena (ver NeonFrame) */
+    const onDrawn = (e) => {
+      if (e.animationName === 'riverNeonPenFade') e.currentTarget.classList.add('is-drawn');
+    };
+    for (const f of features) f.el?.addEventListener('animationend', onDrawn);
+
+    /* Quanto a peça `i` precisa correr para a direita para ficar à frente
+       do cisne agora (cru: pode ser negativo = já está livre) */
+    const dodgeNeed = (i) => {
+      const l = lay[i];
+      if (!wideLayout || !l || l.reach == null) return -Infinity;
+      return pivotX + swan.x + l.reach * swanSize() + DODGE_GAP - l.left;
+    };
+    /* max(0, x) com a quina arredondada: a peça desacelera até parar, sem
+       tranco, e nunca fica mais perto do cisne que o desvio cru */
+    const softDodge = (x) => {
+      if (x >= DODGE_SOFT) return x;
+      if (x <= -DODGE_SOFT) return 0;
+      return ((x + DODGE_SOFT) * (x + DODGE_SOFT)) / (4 * DODGE_SOFT);
+    };
+    const writeDodge = (f, raw) => {
+      const px = raw < 0.1 ? 0 : raw; // resto subpixel da cauda: repousa
+      if (Math.abs(px - f.dodge) < 0.05 && (px !== 0 || f.dodge === 0)) return;
+      f.dodge = px;
+      if (f.body) f.body.style.translate = px ? `${px.toFixed(2)}px 0` : '';
+    };
+
+    const showFeature = (i) => {
+      const f = features[i];
+      if (!f?.el) return;
+      f.el.classList.remove('is-drawn');
+      if (f.leaving) {
+        f.el.classList.remove('is-leaving'); // volta de onde estava
+        f.leaving = false;
       } else {
-        pair.el.style.setProperty('--enter-x', `${stage.from * CARD_DRIFT}px`);
-        void pair.el.offsetWidth; // a entrada parte do lado certo
+        f.el.style.setProperty('--enter-x', `${stage.from * FEATURE_DRIFT}px`);
+        void f.el.offsetWidth; // a entrada parte do lado certo
+        f.shownAt = t;
       }
-      pair.el.classList.add('is-shown');
+      f.on = true;
+      f.el.classList.add('is-shown');
+      /* o primeiro ato já em cena: o teaser do vídeo começa a carregar */
+      if (!teasersPrimed) {
+        teasersPrimed = true;
+        for (const g of features) {
+          if (g.teaser) {
+            g.teaser.preload = 'auto';
+            g.teaser.load();
+          }
+        }
+      }
     };
 
-    const hidePair = (i) => {
-      const pair = pairs[i];
-      if (!pair?.el) return;
-      pair.el.style.setProperty('--exit-x', `${stage.exitTo === 2 ? -CARD_DRIFT : CARD_DRIFT}px`);
-      pair.el.classList.remove('is-shown');
-      pair.el.classList.add('is-leaving');
-      pair.leaving = true;
-      pair.since = t;
+    const hideFeature = (i) => {
+      const f = features[i];
+      if (!f?.el) return;
+      f.el.style.setProperty('--exit-x', `${stage.exitTo === 2 ? -FEATURE_DRIFT : FEATURE_DRIFT}px`);
+      f.el.classList.remove('is-shown');
+      f.el.classList.add('is-leaving');
+      f.on = false;
+      f.leaving = true;
+      f.since = t;
     };
 
-    const syncCards = () => {
-      let want = cardsOn;
+    const syncFeatures = () => {
+      let want = featureOn;
       if (stage.cur < 0 || stage.phase === 'exit' || flow.surge) want = -1;
       else if (
-        cardsOn !== stage.cur &&
-        drift >= CARDS_AT &&
-        Math.abs(acts[stage.cur].a - 1) <= 1 - CARDS_TEXT
+        featureOn !== stage.cur &&
+        drift >= FEATURE_AT &&
+        Math.abs(acts[stage.cur].a - 1) <= 1 - FEATURE_TEXT &&
+        /* só entra quando, à frente do cisne, ainda cabe na tela */
+        dodgeNeed(stage.cur) <= (lay[stage.cur]?.room ?? 0)
       ) {
         want = stage.cur;
       }
-      if (want !== cardsOn) {
-        if (cardsOn >= 0) hidePair(cardsOn);
-        if (want >= 0) showPair(want);
-        cardsOn = want;
+      if (want !== featureOn) {
+        if (featureOn >= 0) hideFeature(featureOn);
+        if (want >= 0) showFeature(want);
+        featureOn = want;
       }
-      for (const pair of pairs) {
-        if (pair.leaving && t - pair.since > CARD_OUT_S) {
-          pair.el.classList.remove('is-leaving');
-          pair.leaving = false;
+      /* em cena, a peça acompanha o cisne até ele liberar o caminho; saindo,
+         fica onde está; fora de cena, zera */
+      if (featureOn >= 0) writeDodge(features[featureOn], softDodge(dodgeNeed(featureOn)));
+      for (const f of features) {
+        if (f.leaving && t - f.since > FEATURE_OUT_S) {
+          f.el.classList.remove('is-leaving');
+          f.leaving = false;
+          f.shownAt = -1;
+          writeDodge(f, 0);
         }
       }
 
       /* a luz do palco acompanha o conteúdo */
       const lit = stage.cur >= 0 && stage.phase !== 'exit';
+      if (lit && stage.cur !== lightAct) {
+        lightAct = stage.cur;
+        placeLight(lightAct);
+      }
       if (lit !== lightOn) {
         lightOn = lit;
         stageLightRef.current?.classList.toggle('is-lit', lit);
+      }
+    };
+
+    /* Odômetro: cada métrica conta do zero quando o card entra (com um
+       pequeno atraso entre elas) e volta a zero quando ele sai de cena */
+    const renderCounters = (dt) => {
+      for (const f of features) {
+        if (!f.stats) continue;
+        f.stats.forEach((s, k) => {
+          const x = f.shownAt < 0 ? 0 : clamp01((t - f.shownAt - COUNT_AT - k * COUNT_STEP) / COUNT_S);
+          if (x === s.x) return; // parado (no zero ou no valor final)
+          s.x = x;
+          writeOdometer(s, s.value * easeCount(x), dt, x === 0 || x === 1);
+          const landed = x === 1;
+          if (landed !== s.landed) {
+            s.landed = landed;
+            s.li.classList.toggle('is-landed', landed);
+          }
+        });
+        /* a última métrica pousou: um brilho atravessa o vidro uma vez */
+        const complete = f.stats.every((s) => s.landed);
+        if (complete !== f.complete) {
+          f.complete = complete;
+          f.el.classList.toggle('is-complete', complete);
+        }
+      }
+    };
+
+    /* Teaser: roda (mudo, em loop) depois que a moldura foi desenhada e
+       enquanto o vídeo está em cena — nunca com o player aberto */
+    const syncTeasers = () => {
+      for (const f of features) {
+        if (!f.teaser) continue;
+        const want = !held && f.shownAt >= 0 && t - f.shownAt >= TEASER_AT;
+        if (want === f.teaserOn) continue;
+        f.teaserOn = want;
+        if (want) f.teaser.play()?.catch?.(() => {});
+        else f.teaser.pause();
+      }
+    };
+
+    const pauseTeasers = () => {
+      for (const f of features) {
+        if (f.teaser && f.teaserOn) {
+          f.teaser.pause();
+          f.teaserOn = false;
+        }
       }
     };
 
@@ -976,12 +1789,16 @@ const SwanRiver = () => {
       updateLock();
       renderRail();
       renderActs(dt);
-      syncCards();
+      syncFeatures();
+      renderCounters(dt);
+      syncTeasers();
     };
 
-    /* ---------- Loop: só roda com a seção perto da tela ---------- */
+    /* ---------- Loop: só roda com a seção perto da tela (e com o player
+       do vídeo fechado) ---------- */
     let raf = 0;
     let last = 0;
+    let inView = false;
     const loop = (now) => {
       raf = requestAnimationFrame(loop);
       const dt = last ? Math.min(0.1, Math.max(0.001, (now - last) / 1000)) : 1 / 60;
@@ -989,13 +1806,20 @@ const SwanRiver = () => {
       if (L) tick(dt);
     };
     const start = () => {
-      if (raf) return;
+      if (raf || held) return;
       last = 0;
       raf = requestAnimationFrame(loop);
     };
     const stop = () => {
       cancelAnimationFrame(raf);
       raf = 0;
+      pauseTeasers();
+    };
+
+    const onHold = (e) => {
+      held = !!e.detail?.hold;
+      if (held) stop();
+      else if (inView) start();
     };
 
     measure();
@@ -1009,7 +1833,11 @@ const SwanRiver = () => {
     if (L) tick(1 / 60);
 
     const io = new IntersectionObserver(
-      ([entry]) => (entry.isIntersecting ? start() : stop()),
+      ([entry]) => {
+        inView = entry.isIntersecting;
+        if (inView) start();
+        else stop();
+      },
       { rootMargin: '200px 0px' }
     );
     io.observe(section);
@@ -1024,7 +1852,7 @@ const SwanRiver = () => {
     ro.observe(sticky);
     ro.observe(section);
 
-    /* a altura dos textos (e com ela a posição dos cards) muda com a fonte */
+    /* a altura dos textos (e com ela a posição das peças) muda com a fonte */
     let alive = true;
     document.fonts?.ready.then(() => alive && measure());
 
@@ -1032,6 +1860,7 @@ const SwanRiver = () => {
     window.addEventListener('wheel', onUserScrollIntent, { passive: true });
     window.addEventListener('touchstart', onUserScrollIntent, { passive: true });
     window.addEventListener('keydown', onUserScrollIntent);
+    window.addEventListener('swn:river-hold', onHold);
     document.addEventListener('click', onClick, true);
 
     return () => {
@@ -1045,7 +1874,9 @@ const SwanRiver = () => {
       window.removeEventListener('wheel', onUserScrollIntent);
       window.removeEventListener('touchstart', onUserScrollIntent);
       window.removeEventListener('keydown', onUserScrollIntent);
+      window.removeEventListener('swn:river-hold', onHold);
       document.removeEventListener('click', onClick, true);
+      for (const f of features) f.el?.removeEventListener('animationend', onDrawn);
     };
   }, [reduced]);
 
@@ -1062,10 +1893,8 @@ const SwanRiver = () => {
           <ActWord word={act.word} />
           <p className="swan-river-act-caption">{act.caption}</p>
           {reduced && (
-            <div className="swan-river-pair">
-              {act.cards.map((card, j) => (
-                <RiverCard key={j} card={card} side={SIDES[j]} />
-              ))}
+            <div className={`swan-river-feature swan-river-feature--static swan-river-feature--${act.video ? 'video' : 'stats'}`}>
+              {act.video ? <RiverVideo video={act.video} reduced /> : <StatsCard stats={act.stats} reduced />}
             </div>
           )}
         </div>
@@ -1160,18 +1989,18 @@ const SwanRiver = () => {
         {!reduced && actsMarkup}
 
         {!reduced && (
-          <div className="swan-river-cards">
+          <div className="swan-river-features">
             {ACTS.map((act, i) => (
               <div
                 key={act.num}
                 ref={(el) => {
-                  pairRefs.current[i] = el;
+                  featureRefs.current[i] = el;
                 }}
-                className="swan-river-pair"
+                className={`swan-river-feature swan-river-feature--${act.video ? 'video' : 'stats'}`}
               >
-                {act.cards.map((card, j) => (
-                  <RiverCard key={j} card={card} side={SIDES[j]} />
-                ))}
+                <div className="swan-river-feature-body">
+                  {act.video ? <RiverVideo video={act.video} /> : <StatsCard stats={act.stats} />}
+                </div>
               </div>
             ))}
           </div>
